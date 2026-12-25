@@ -1,0 +1,155 @@
+name: Planck ARM64 kernel check
+
+on:
+  push:
+    branches: [ci/planck-xnu-arm64]
+    paths: [.github/workflows/planck-macos.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: planck-arm64-intel-check
+  cancel-in-progress: false
+
+jobs:
+  kernel:
+    if: github.repository == 'q-Mony/UniXNU'
+    runs-on: macos-26-intel
+    timeout-minutes: 90
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+      HOMEBREW_NO_ENV_HINTS: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the core used by the Planck build
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/UniXNU
+          ref: 7b1237932be1c66c85b39ddb702e1473deb1cc3b
+          path: src
+          persist-credentials: false
+      - name: Check out the Planck device description
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: hacksynth/UniXNU-planck
+          ref: a286de87e7fcc625876c106950911ccf691fb502
+          path: device
+          persist-credentials: false
+      - name: Select Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.13'
+      - name: Verify the fixed sources and host SDK
+        run: |
+          set -euo pipefail
+          test "$(git -C src rev-parse HEAD)" = 7b1237932be1c66c85b39ddb702e1473deb1cc3b
+          test "$(git -C device rev-parse HEAD)" = a286de87e7fcc625876c106950911ccf691fb502
+          test -d "$DEVELOPER_DIR"
+          mkdir -p "$RUNNER_TEMP/report"
+          {
+            git -C src rev-parse HEAD
+            git -C device rev-parse HEAD
+            uname -m
+            xcodebuild -version
+            xcrun --sdk iphoneos --show-sdk-version
+            python3 --version
+          } | tee "$RUNNER_TEMP/report/inputs.txt"
+          df -h "$GITHUB_WORKSPACE"
+      - name: Install the host build tools
+        run: |
+          set -euo pipefail
+          brew install llvm lld mtools dtc
+          for tool in unifdef cmake ninja; do
+            if ! command -v "$tool" >/dev/null; then
+              brew install "$tool"
+              echo "$(brew --prefix "$tool")/bin" >> "$GITHUB_PATH"
+            fi
+          done
+      - name: Prepare the merged board source series
+        run: |
+          set -euo pipefail
+          cp src/patches/xnu/*.patch device/patches/xnu/
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('src/scripts/build-xnu-4k-baseline.sh')
+          body = p.read_text()
+          start = 'for LATE_PATCH in "$ROOT/patches/xnu/zzz-boot-progress.patch"'
+          assert body.count(start) == 1
+          replacement = 'for LATE_PATCH in "$ROOT/patches/xnu/zzz-planck-xhci-personality.patch" "$ROOT/patches/xnu/zzz-boot-progress.patch"'
+          p.write_text(body.replace(start, replacement, 1))
+          PY
+          bash -n src/scripts/build-xnu-4k-baseline.sh
+      - name: Configure Planck for iPadOS 17.7.11
+        working-directory: src
+        run: |
+          set -euo pipefail
+          ./unixnu defconfig planck_defconfig -D "$GITHUB_WORKSPACE/device"
+          ./unixnu fetch -D "$GITHUB_WORKSPACE/device"
+          ./unixnu ipsw fetch KernelCache -D "$GITHUB_WORKSPACE/device"
+      - name: Compile and prelink the ARM64 kernel
+        working-directory: src
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ./unixnu build kernel -D "$GITHUB_WORKSPACE/device"
+      - name: Check Mach-O architecture, type and digest
+        working-directory: src
+        run: |
+          set -euo pipefail
+          kernel=out/planck/kernel/kernel.macho
+          test -s "$kernel"
+          python3 - <<'PY'
+          import struct
+          from pathlib import Path
+          path = Path('out/planck/kernel/kernel.macho')
+          with path.open('rb') as f:
+              magic, cpu, _, kind, count, size, _, _ = struct.unpack('<8I', f.read(32))
+          assert (magic,cpu,kind) == (0xfeedfacf,0x100000c,2)
+          assert count > 0 and 32 + size <= path.stat().st_size
+          print('Verified ARM64 MH_EXECUTE')
+          PY
+          shasum -a 256 "$kernel" | tee "$RUNNER_TEMP/report/kernel.sha256"
+          stat -f '%z bytes' "$kernel" | tee "$RUNNER_TEMP/report/kernel.size"
+          xcrun llvm-objdump --macho --private-headers "$kernel" > "$RUNNER_TEMP/report/kernel-headers.txt"
+      - name: Collect build diagnostics
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/report"
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          root = Path('src/out/planck/logs')
+          report = Path(os.environ['RUNNER_TEMP']) / 'report' / 'diagnostics.txt'
+          with report.open('w') as out:
+              for path in sorted(root.glob('*.log')):
+                  if not path.is_file() or path.is_symlink():
+                      continue
+                  print(path.name, path.stat().st_size, file=out)
+                  with path.open(errors='replace') as f:
+                      hits = []
+                      for line in f:
+                          if len(line)>500 or re.search(r'(?i)token|secret|password|credential|authorization|https?://|private key', line):
+                              continue
+                          if re.search(r'(?i)fatal error:|: error:|^error:|^ld:|^undefined symbols|no such file or directory|^make.*\*\*\*|^traceback', line):
+                              hits.append(line.rstrip())
+                  for line in hits[:12]:
+                      print(line, file=out)
+          PY
+      - name: Retain only text records
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: planck-arm64-record-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/report/inputs.txt
+            ${{ runner.temp }}/report/diagnostics.txt
+            ${{ runner.temp }}/report/kernel.sha256
+            ${{ runner.temp }}/report/kernel.size
+            ${{ runner.temp }}/report/kernel-headers.txt
+          if-no-files-found: warn
+          retention-days: 7
