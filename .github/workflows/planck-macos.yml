@@ -63,13 +63,20 @@ jobs:
       - name: Install the host build tools
         run: |
           set -euo pipefail
-          brew install llvm lld mtools dtc
-          for tool in unifdef cmake ninja; do
-            if ! command -v "$tool" >/dev/null; then
-              brew install "$tool"
-              echo "$(brew --prefix "$tool")/bin" >> "$GITHUB_PATH"
-            fi
+          llvm_bin="$(brew --prefix llvm@20)/bin"
+          mkdir -p "$RUNNER_TEMP/llvm-tools"
+          for name in llvm-objcopy llvm-nm llvm-ar llvm-ranlib llvm-readobj llvm-objdump; do
+            test -x "$llvm_bin/$name"
+            ln -s "$llvm_bin/$name" "$RUNNER_TEMP/llvm-tools/$name"
           done
+          echo "$RUNNER_TEMP/llvm-tools" >> "$GITHUB_PATH"
+          "$llvm_bin/llvm-objcopy" --version
+          xcrun --sdk iphoneos clang --version
+          command -v cmake ninja
+          if ! command -v unifdef >/dev/null; then
+            brew install --force-bottle unifdef
+            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          fi
       - name: Prepare the merged board source series
         run: |
           set -euo pipefail
@@ -115,6 +122,54 @@ jobs:
           shasum -a 256 "$kernel" | tee "$RUNNER_TEMP/report/kernel.sha256"
           stat -f '%z bytes' "$kernel" | tee "$RUNNER_TEMP/report/kernel.size"
           xcrun llvm-objdump --macho --private-headers "$kernel" > "$RUNNER_TEMP/report/kernel-headers.txt"
+      - name: Encrypt the verified kernel for the local recipient
+        working-directory: src
+        env:
+          RECIPIENT: |
+            -----BEGIN CERTIFICATE-----
+            MIIEMTCCApmgAwIBAgIUQd5b+/0eF43Fs2lVnrs+1PUI6IYwDQYJKoZIhvcNAQEL
+            BQAwIDEeMBwGA1UEAwwVUGxhbmNrIGJ1aWxkIHJlY2VpdmVyMB4XDTI2MTIyNTE4
+            MzMwM1oXDTI3MDEwODE4MzMwM1owIDEeMBwGA1UEAwwVUGxhbmNrIGJ1aWxkIHJl
+            Y2VpdmVyMIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAmz3aIAwG70qb
+            bwj5kD6BIsCCZvLmT/DLrhLlWkstYs0pJsZrF09UYY/J/uDk1dnGx7iZWxAPrHsi
+            m5skh+asIHN5fXJpN9zy1QFXAmBMoRYvL5pNn4g6+L4edSSDxc3o/f/6r+dgVXic
+            io36Jjgemr8lUI44KTtPRcxB+IOlgZLOowLpS7Uo9DfzAlD2GuMrnIDAkcY8CVxl
+            7a6oUerjst13p6/UrmQI3VtS7HYQKlCf4WE2BKGnGH+pvScbZn3LOa3M8oK6PtaV
+            Y/aBB6RKorFOuYTuzBJO1zBpLCiNCKngasq7DM69fU9lfOMw+3h3CHX+D9tz1u2t
+            bH2RA5WgD2xg+slOCG1RcAONVdTucYh+gNmpwkC4MyqxkNh90wWAwU3/ON2vy0Bi
+            7Ax2y+rlwkBaxFYK3jjPBH2wKtWFNAJEBSVZDuWSjSyJABLS8EmuwnBs9gDxBPvH
+            tjDPFJ+j1gwS9oNQJCkrdlw9jnV+NPqqdfJhDp72yK0+H7mexwNFAgMBAAGjYzBh
+            MB0GA1UdDgQWBBQ8tOBJBbH74GfVFDK6xB5k4dgFGjAfBgNVHSMEGDAWgBQ8tOBJ
+            BbH74GfVFDK6xB5k4dgFGjAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIF
+            IDANBgkqhkiG9w0BAQsFAAOCAYEAQrq4TysHmtYWapmElCiaA2js5BkGSgqsszSe
+            8HjIzEnKX17QDV9uhFhjflnqAr5CbFKP62L3oVEpE2VI3TL5tGHd1znGWQRcoVFN
+            CENlACiZTdaw/HertdB6Gp4q2mhvbqLf5YomJxAGJh1SPil9y5mR/diGMcyJKs95
+            0BNwknXoJqK2f543gRorc3DVfoWveR/4pHQIuVtkq017EHfbcnrZSys/ijp8KO0i
+            aYAnvdsYMcG84l6ASs5uPWJa1ZCw2zBT9dv+O0qD1njCnPVphwq/BJUiK4kumNIq
+            LpIR2Ckgsmteik7QU2nPDVWhJFPctsE56jPAUlvMtX5NghbzLjGTIxWG6rtO6h7S
+            dDB2Ou7ttktKaj17xzpg7OSzQVs8DpXcF2qs8TKOZmmSrC4aEgrL9I1g0Ba5lJAP
+            W3eUM82Qqg4032lYVq3bRnPnQQ8Fm5Njk7wpEjHo3R4lAceC57Fo9fxyRpJ9l8b0
+            NszUuERJ0zim72ZaLQ4aV6KXBw7j
+            -----END CERTIFICATE-----
+        run: |
+          set -euo pipefail
+          umask 077
+          ssl="$(brew --prefix openssl@3)/bin/openssl"
+          test "$(printf '%s' "$RECIPIENT" | shasum -a 256 | cut -d' ' -f1)" = f4edca29193ef0f63bd3c7aefc362b6ed657b431bf6ed16410e3e793ff379ade
+          shasum -a 256 -c "$RUNNER_TEMP/report/kernel.sha256"
+          "$ssl" cms -encrypt -binary -outform DER -aes-256-gcm \
+            -in out/planck/kernel/kernel.macho -out "$RUNNER_TEMP/kernel.cms" \
+            -recip <(printf '%s' "$RECIPIENT") \
+            -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256
+          test -s "$RUNNER_TEMP/kernel.cms"
+      - name: Transfer only encrypted output
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: planck-cms-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/kernel.cms
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
       - name: Collect build diagnostics
         if: always()
         run: |
