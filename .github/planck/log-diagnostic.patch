@@ -1,0 +1,120 @@
+--- a/scripts/build-planck-shim.py
++++ b/scripts/build-planck-shim.py
+@@ -972,6 +972,43 @@
+     return false;
+ }
+ 
++// BEGIN PlanckLogStatus
++// These metrics are for the fixed V4 display implementation. No frame contents or addresses.
++extern "C" volatile uint32_t native_legacy_client_calls;
++extern "C" volatile uint32_t native_legacy_swap_validation_calls;
++extern "C" volatile uint32_t native_legacy_swap_validation_result;
++extern "C" volatile uint32_t native_legacy_transfer_calls;
++extern "C" volatile int native_legacy_transfer_status;
++extern "C" volatile uint32_t native_legacy_retirement_calls;
++extern "C" volatile uint32_t native_legacy_presented_generation;
++extern "C" volatile uint32_t native_legacy_retired_frames;
++extern "C" volatile int planck_screen_muted;
++static uint32_t g_bootlog_write_failures = 0;
++static uint32_t g_bootlog_lock_skips = 0;
++
++// Called before taking the storage lock. Use the existing log buffer and flush path.
++// Counts describe previous attempts. An unavailable sink cannot confirm thread liveness.
++static void bootlog_pending_status(uint32_t secs) {
++    const uint32_t failed = __atomic_load_n(&g_bootlog_write_failures, __ATOMIC_RELAXED);
++    const uint32_t skipped = __atomic_load_n(&g_bootlog_lock_skips, __ATOMIC_RELAXED);
++    static uint32_t last_failed = 0, last_skipped = 0, last_sample = 0;
++    const bool changes = failed != last_failed || skipped != last_skipped;
++    // Bound output even if every attempt fails. Only pending-data polls reach this code.
++    if (last_sample && secs > 15u && secs != 30u && secs % 60u != 0u &&
++        !(changes && (secs - last_sample >= 60u || (failed == 1u && !last_failed) ||
++                      (skipped == 1u && !last_skipped)))) return;
++    last_sample = secs; last_failed = failed; last_skipped = skipped;
++    printf("PlanckLogStatus t=%u fail=%u skip=%u commit=%u client=%u swap=%u acc=%u "
++           "xfer=%u status=0x%x retire=%u pres=%u frames=%u mute=%u\n",
++           secs, failed, skipped, static_cast<unsigned>(g_bootlog_flushed),
++           native_legacy_client_calls, native_legacy_swap_validation_calls,
++           native_legacy_swap_validation_result, native_legacy_transfer_calls,
++           static_cast<unsigned>(native_legacy_transfer_status), native_legacy_retirement_calls,
++           native_legacy_presented_generation, native_legacy_retired_frames,
++           static_cast<unsigned>(planck_screen_muted));
++}
++// END PlanckLogStatus
++
+ static void bootlog_flush_locked(bool force_sync) {
+     if (!g_bootlog_start_lba || !g_xhci.ready || g_bootlog_in_flush) return;
+     g_bootlog_in_flush = true;
+@@ -986,7 +1023,8 @@
+         uint32_t s_end = (tail_end + 511u) / 512u;
+         if (s_end > g_bootlog_max_secs) s_end = g_bootlog_max_secs;
+         // Write a clean end marker right after cur so old previous-boot text is clearly separated
+-        static const char kEndMark[24] = "\n--- BOOTLOG END ---\n  ";
++        static const char kEndMark[] = "\n--- BOOTLOG END ---\n  \n";
++        static_assert(sizeof(kEndMark) - 1u == 24u, "boot log marker length");
+         uint8_t sec_buf[4096];
+         uint32_t s = s_begin;
+         while (s < s_end) {
+@@ -998,17 +1036,23 @@
+                 uint32_t copy_n = (cur - off < bytes) ? (cur - off) : bytes;
+                 memcpy(sec_buf, g_bootlog_buf + off, copy_n);
+             }
+-            if (cur >= off && cur < off + bytes) {
+-                uint32_t m_off = cur - off;
+-                uint32_t m_len = (bytes - m_off < 23u) ? (bytes - m_off) : 23u;
+-                memcpy(sec_buf + m_off, kEndMark, m_len);
+-                if (m_off + m_len < bytes) sec_buf[m_off + m_len] = '\n';
+-            }
+-            if (!xhci_rw_raw(&g_xhci, g_bootlog_start_lba + s, chunk, sec_buf, false)) break;
++            // Copy the part of the complete marker belonging to this chunk.
++            const uint32_t mark_start = cur > off ? cur : off;
++            const uint32_t mark_end = tail_end < off + bytes ? tail_end : off + bytes;
++            if (mark_start < mark_end) {
++                memcpy(sec_buf + (mark_start - off), kEndMark + (mark_start - cur), mark_end - mark_start);
++            }
++            if (!xhci_rw_raw(&g_xhci, g_bootlog_start_lba + s, chunk, sec_buf, false)) {
++                __atomic_fetch_add(&g_bootlog_write_failures, 1u, __ATOMIC_RELAXED);
++                break;
++            }
+             s += chunk;
+         }
+-        g_bootlog_flushed = cur;
+-        g_bootlog_last_flush_abs = mach_absolute_time();
++        // A failed transfer leaves the previous flush position pending for the next poll.
++        if (s == s_end) {
++            g_bootlog_flushed = cur;
++            g_bootlog_last_flush_abs = mach_absolute_time();
++        }
+     }
+     g_bootlog_in_flush = false;
+ }
+@@ -1153,6 +1197,7 @@
+         }
+         if ((secs % 3u) == 0u && g_bootlog_gate && g_bootlog_start_lba &&
+             __atomic_load_n(&g_bootlog_len, __ATOMIC_ACQUIRE) > g_bootlog_flushed) {
++            bootlog_pending_status(secs);
+             planck_hb_in_gate = 1;
+             if (IOLockTryLock(g_bootlog_gate)) {
+                 planck_draw_dot(0xffffff00u);
+@@ -1165,6 +1210,7 @@
+                 planck_hb_last_abs = mach_absolute_time();
+                 planck_draw_dot(alive_col);
+             } else {
++                __atomic_fetch_add(&g_bootlog_lock_skips, 1u, __ATOMIC_RELAXED);
+                 // USB gate busy: show orange dot instead of blocking flusher/watchdog!
+                 planck_draw_dot(0xffff8000u);
+             }
+@@ -1275,9 +1321,13 @@
+         g_bootlog_gate = gate;
+         if (g_bootlog_start_lba) {
+             thread_t thr = nullptr;
+-            if (kernel_thread_start(planck_bootlog_flusher, nullptr, &thr) == KERN_SUCCESS) {
++            kern_return_t result = kernel_thread_start(planck_bootlog_flusher, nullptr, &thr);
++            if (result == KERN_SUCCESS) {
+                 thread_deallocate(thr);
+             }
++            printf("PlanckLogWorker create_rc=%d\n", (int)result);
++        } else {
++            printf("PlanckLogWorker no_log_target\n");
+         }
+         setProperty("device-type", "Generic");
+         OSReturn r_sf = OSKext::loadKextWithIdentifier(
