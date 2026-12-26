@@ -1,0 +1,297 @@
+name: Planck USB kernel and blank user volume
+
+on:
+  push:
+    branches: [ci/planck-xnu-arm64]
+    paths: [.github/workflows/planck-usb.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: planck-usb-build
+  cancel-in-progress: false
+
+jobs:
+  kernel:
+    if: github.repository == 'q-Mony/UniXNU'
+    runs-on: macos-26-intel
+    timeout-minutes: 90
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+      HOMEBREW_NO_ENV_HINTS: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the core used by the Planck build
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/UniXNU
+          ref: 7b1237932be1c66c85b39ddb702e1473deb1cc3b
+          path: src
+          persist-credentials: false
+      - name: Check out the Planck device description
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: hacksynth/UniXNU-planck
+          ref: a286de87e7fcc625876c106950911ccf691fb502
+          path: device
+          persist-credentials: false
+      - name: Select Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.13'
+      - name: Verify the fixed sources and host SDK
+        run: |
+          set -euo pipefail
+          test "$(git -C src rev-parse HEAD)" = 7b1237932be1c66c85b39ddb702e1473deb1cc3b
+          test "$(git -C device rev-parse HEAD)" = a286de87e7fcc625876c106950911ccf691fb502
+          test -d "$DEVELOPER_DIR"
+          mkdir -p "$RUNNER_TEMP/report"
+          {
+            git -C src rev-parse HEAD
+            git -C device rev-parse HEAD
+            uname -m
+            xcodebuild -version
+            xcrun --sdk iphoneos --show-sdk-version
+            python3 --version
+          } | tee "$RUNNER_TEMP/report/inputs.txt"
+          df -h "$GITHUB_WORKSPACE"
+      - name: Install the host build tools
+        run: |
+          set -euo pipefail
+          llvm_bin="$(brew --prefix llvm@20)/bin"
+          mkdir -p "$RUNNER_TEMP/llvm-tools"
+          for name in llvm-objcopy llvm-nm llvm-ar llvm-ranlib llvm-readobj llvm-objdump; do
+            test -x "$llvm_bin/$name"
+            ln -s "$llvm_bin/$name" "$RUNNER_TEMP/llvm-tools/$name"
+          done
+          echo "$RUNNER_TEMP/llvm-tools" >> "$GITHUB_PATH"
+          "$llvm_bin/llvm-objcopy" --version
+          xcrun --sdk iphoneos clang --version
+          command -v cmake ninja
+          if ! command -v unifdef >/dev/null; then
+            brew install --force-bottle unifdef
+            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Prepare the merged board source series
+        run: |
+          set -euo pipefail
+          cp src/patches/xnu/*.patch device/patches/xnu/
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('src/scripts/build-xnu-4k-baseline.sh')
+          body = p.read_text()
+          start = 'for LATE_PATCH in "$ROOT/patches/xnu/zzz-boot-progress.patch"'
+          assert body.count(start) == 1
+          replacement = 'for LATE_PATCH in "$ROOT/patches/xnu/zzz-planck-xhci-personality.patch" "$ROOT/patches/xnu/zzz-boot-progress.patch"'
+          p.write_text(body.replace(start, replacement, 1))
+          PY
+          bash -n src/scripts/build-xnu-4k-baseline.sh
+      - name: Create an empty Data volume and populate from the Apple factory image
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 - <<'PY'
+          import hashlib, json, os, plistlib, re, shutil, struct, subprocess, uuid, zipfile
+          from pathlib import Path
+          from contextlib import contextmanager
+          import tomllib
+          work = Path(os.environ['RUNNER_TEMP']) / 'usb-media'
+          work.mkdir()
+          device = Path('device')
+          cfg = device / 'configs/planck_defconfig'
+          assert hashlib.sha256(cfg.read_bytes()).hexdigest() == '5f8f01030ee36e286cf92872977564d6bda3a816c70133233381565481e7da1e'
+          url = tomllib.loads((device/'board.toml').read_text())['ipsw']['url']
+          assert url.startswith('https://updates.cdn-apple.com/') and url.endswith('21H461_Restore.ipsw')
+          dmg = work/'os.dmg'
+          cmd = ['curl','-q','--proto','=https','--proto-redir','=https','-fLsS','--retry','3','--retry-all-errors','--connect-timeout','25','--max-time','1250']
+          subprocess.run(cmd+['--range','1591988020-6749394088','--output',str(dmg),url],check=True)
+          if dmg.stat().st_size == 6835124840:
+              archive=work/'restore.ipsw'
+              dmg.rename(archive)
+              with zipfile.ZipFile(archive) as z, z.open('044-76040-038.dmg') as src, dmg.open('xb') as dst:
+                  shutil.copyfileobj(src,dst,2**20)
+              archive.unlink()
+          def sha(path):
+              with path.open('rb') as f:
+                  return hashlib.file_digest(f,'sha256').hexdigest()
+          assert dmg.stat().st_size==5157406069 and sha(dmg)=='3f99b859c9728379110b66657c7b15285bcb1925ad8b5726542e2cdcf8b1028d'
+          print('Verified the 21H461 OS DMG',flush=True)
+          @contextmanager
+          def attach(img, name, readonly):
+              mp=work/name
+              mp.mkdir()
+              flags=['-readonly'] if readonly else []
+              args=['hdiutil','attach','-nobrowse','-owners','on','-mountpoint',str(mp),'-plist']+flags+[str(img)]
+              meta=plistlib.loads(subprocess.check_output(args))
+              dev=meta['system-entities'][0]['dev-entry']
+              assert re.fullmatch(r'/dev/disk\d+(?:s\d+)?',dev)
+              try:
+                  assert os.path.ismount(mp)
+                  yield mp
+              finally:
+                  subprocess.run(['hdiutil','detach',dev],check=True)
+          raw=work/'data.cdr'
+          subprocess.run(['hdiutil','create','-size','8g','-layout','NONE','-fs','APFS','-volname','Data','-type','UDTO',str(raw)],check=True)
+          with attach(dmg,'factory',True) as src, attach(raw,'fresh',False) as vol:
+              original=src/'private/var'
+              assert (src/'sbin/launchd').is_file() and original.is_dir() and not original.is_symlink()
+              info=plistlib.loads(subprocess.check_output(['diskutil','info','-plist',str(vol)]))
+              assert info['VolumeName']=='Data' and info.get('FilesystemType','').lower()=='apfs'
+              vid=str(uuid.UUID(info['VolumeUUID'])).upper()
+              subprocess.run(['sudo','-n','/usr/bin/ditto','--noqtn',str(original),str(vol)],check=True)
+              assert all((vol/i).is_dir() for i in ('mobile','root','db'))
+              os.sync()
+          dmg.unlink()
+          with raw.open('rb') as f:
+              nx=f.read(4096)
+          assert nx[32:36]==b'NXSB' and struct.unpack_from('<I',nx,36)[0]*struct.unpack_from('<Q',nx,40)[0]==raw.stat().st_size
+          key='CONFIG_XNU_OWNER_DATA_VOLUME_UUID'
+          source=cfg.read_text()
+          text,count=re.subn(r'(?m)^'+key+r'="39D4B77E-F0FE-4EED-892B-689A8044C777"$',key+'="'+vid+'"',source)
+          assert count==1 and text!=source
+          cfg.write_text(text)
+          record={'build':'21H461','volume_uuid':vid,'container_uuid':str(uuid.UUID(bytes=nx[72:88])).upper(),'size_bytes':raw.stat().st_size,'sha256':sha(raw),'source':'Apple OS 044-76040-038.dmg private/var','config_sha256':sha(cfg)}
+          (work.parent/'report/data.json').write_text(json.dumps(record,indent=2)+'\n')
+          print('Data volume',vid,'bytes',raw.stat().st_size,flush=True)
+          with (work.parent/'data.img.gz').open('xb') as stream:
+              subprocess.run(['/usr/bin/gzip','-1','-c',str(raw)],stdout=stream,check=True)
+          raw.unlink()
+          PY
+      - name: Configure Planck for iPadOS 17.7.11
+        working-directory: src
+        run: |
+          set -euo pipefail
+          ./unixnu defconfig planck_defconfig -D "$GITHUB_WORKSPACE/device"
+          ./unixnu fetch -D "$GITHUB_WORKSPACE/device"
+          ./unixnu ipsw fetch KernelCache -D "$GITHUB_WORKSPACE/device"
+      - name: Compile and prelink the ARM64 kernel
+        working-directory: src
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ./unixnu build kernel -D "$GITHUB_WORKSPACE/device"
+      - name: Check Mach-O architecture, type and digest
+        working-directory: src
+        run: |
+          set -euo pipefail
+          kernel=out/planck/kernel/kernel.macho
+          test -s "$kernel"
+          python3 - <<'PY'
+          import struct
+          from pathlib import Path
+          path = Path('out/planck/kernel/kernel.macho')
+          with path.open('rb') as f:
+              magic, cpu, _, kind, count, size, _, _ = struct.unpack('<8I', f.read(32))
+          assert (magic,cpu,kind) == (0xfeedfacf,0x100000c,2)
+          assert count > 0 and 32 + size <= path.stat().st_size
+          print('Verified ARM64 MH_EXECUTE')
+          PY
+          shasum -a 256 "$kernel" | tee "$RUNNER_TEMP/report/kernel.sha256"
+          stat -f '%z bytes' "$kernel" | tee "$RUNNER_TEMP/report/kernel.size"
+          xcrun llvm-objdump --macho --private-headers "$kernel" > "$RUNNER_TEMP/report/kernel-headers.txt"
+      - name: Encrypt the verified kernel for the local recipient
+        working-directory: src
+        env:
+          RECIPIENT: |
+            -----BEGIN CERTIFICATE-----
+            MIIEMTCCApmgAwIBAgIUJZj0noQ+MB8NDSNJ1Zdjg2c+6q8wDQYJKoZIhvcNAQEL
+            BQAwIDEeMBwGA1UEAwwVUGxhbmNrIGJ1aWxkIHJlY2VpdmVyMB4XDTI2MTIyNTE5
+            MDAyNloXDTI3MDEwODE5MDAyNlowIDEeMBwGA1UEAwwVUGxhbmNrIGJ1aWxkIHJl
+            Y2VpdmVyMIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAo7GUTpINqdG8
+            cSHEkxrnzsFD8ydEVVaff7uk38TAs3Uv+pkg84Typo2xdvb/XWxRxyK//LNMdE02
+            MtzsXBTbpPchiM+aYi0SAPiDgy+mqbw+96gyCh+OvAoKRaa6rJAO7owky7HSlaVU
+            5BOBwrFk2/X5HIKEFiQ8aqJ645zEc2dI1L8fC3dWwVU1REeUVvl8tBdTsdgt/oCg
+            wrsCP0eEMGK+NpDHTAj8Q8Wl3vyLmIdsHeBZnNjK/Ojucj1kDlcuJYuM5/8XdRLi
+            3Po984HWpf1hq4kqKW3Un5yDK5SzHK/4wVT7tbsYgHHhswFUjBrHsLXuP2kyv/Qn
+            PoBvzTbdNhC96IR60cXp0fCHhrwPe1+pz7mvXdciOJ80Orj1/a2HwpnVnlMylyxl
+            V2ANjUF43jJJ5u/NkYDf1QOXz6ttecOSiygOGQ/T199QUvpjtteHs8Da2rBAwJXn
+            fr9sxh8JV3b8iQ6+85PHtghc5Z7hgEd1NY+aIb8kzbsVWSLhfRGtAgMBAAGjYzBh
+            MB0GA1UdDgQWBBS4GRNbdtwnOIat7de4tFrCKpFWuTAfBgNVHSMEGDAWgBS4GRNb
+            dtwnOIat7de4tFrCKpFWuTAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIF
+            IDANBgkqhkiG9w0BAQsFAAOCAYEAXrEZm82MkVsahkT2F+34vw+L/qvgD7yRwqA5
+            mAl4B7zfmrkM2/jNug7paMl5P6Dnw787W1A9MrBN4a1pXIhC0y9+eqeSAovYpnX8
+            BqZeQ6ZLUNPBDygKT87+ZEd+fXxObldvKgSTHm9n/s/jXm1f26CNsATu5/uVJokO
+            Y3vkRLoxpbEMucP7Pxgdvr/uTIXuBWcJRmW4Bnbi0lMfWnaJhlRxChL3o6bPMcRu
+            b//YHlhNBlLZZyvavafD7L22juaww+s8WfEclE9iu91ERl+RElUqOtDMwvaRC0tx
+            XKHsNQTTqAk022eFWVXPCd+kq8x0ASmfx1Rcpk37rCntiXJJafPHgnmCSNAmBhlO
+            /3FYgMo9sbHTpE64TWSR8TGYJCUrQhVQhYYGQAliqta22UHvC7DXcIbwVY6agi/l
+            1J5M+K1yyoY+5jUEdO7wfNDYB/oQLa0EiwAKqfc+WlGZkptqpsFgYz9vCqtCDVbA
+            y4vngf/N1od1v6lzL4XFNmYU8FEn
+            -----END CERTIFICATE-----
+        run: |
+          set -euo pipefail
+          umask 077
+          ssl="$(brew --prefix openssl@3)/bin/openssl"
+          test "$(printf '%s' "$RECIPIENT" | shasum -a 256 | cut -d' ' -f1)" = 1756e9ac3085931e12acc7d721e310ef679b7a0d481ae0a8cd76015ee091569d
+          shasum -a 256 -c "$RUNNER_TEMP/report/kernel.sha256"
+          "$ssl" cms -encrypt -binary -outform DER -aes-256-gcm \
+            -in out/planck/kernel/kernel.macho -out "$RUNNER_TEMP/kernel.cms" \
+            -recip <(printf '%s' "$RECIPIENT") \
+            -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256
+          test -s "$RUNNER_TEMP/kernel.cms"
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          record=json.loads((Path(os.environ['RUNNER_TEMP'])/'report/data.json').read_text())
+          kernel=Path('out/planck/kernel/kernel.macho').read_bytes()
+          for vid in (record['volume_uuid'],'04769D26-2CA0-4825-B443-E2E5F88300F2','8846FE78-2910-4297-AF97-D59BB6F8FC16'):
+              assert vid.encode() in kernel
+          PY
+          "$ssl" cms -encrypt -binary -outform DER -aes-256-gcm \
+            -in "$RUNNER_TEMP/data.img.gz" -out "$RUNNER_TEMP/data.cms" \
+            -recip <(printf '%s' "$RECIPIENT") \
+            -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256
+          test -s "$RUNNER_TEMP/data.cms"
+      - name: Transfer only encrypted output
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: planck-usb-cms-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/kernel.cms
+            ${{ runner.temp }}/data.cms
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Collect build diagnostics
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/report"
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          root = Path('src/out/planck/logs')
+          report = Path(os.environ['RUNNER_TEMP']) / 'report' / 'diagnostics.txt'
+          with report.open('w') as out:
+              for path in sorted(root.glob('*.log')):
+                  if not path.is_file() or path.is_symlink():
+                      continue
+                  print(path.name, path.stat().st_size, file=out)
+                  with path.open(errors='replace') as f:
+                      hits = []
+                      for line in f:
+                          if len(line)>500 or re.search(r'(?i)token|secret|password|credential|authorization|https?://|private key', line):
+                              continue
+                          if re.search(r'(?i)fatal error:|: error:|^error:|^ld:|^undefined symbols|no such file or directory|^make.*\*\*\*|^traceback', line):
+                              hits.append(line.rstrip())
+                  for line in hits[:12]:
+                      print(line, file=out)
+          PY
+      - name: Retain only text records
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: planck-usb-record-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/report/inputs.txt
+            ${{ runner.temp }}/report/data.json
+            ${{ runner.temp }}/report/diagnostics.txt
+            ${{ runner.temp }}/report/kernel.sha256
+            ${{ runner.temp }}/report/kernel.size
+            ${{ runner.temp }}/report/kernel-headers.txt
+          if-no-files-found: warn
+          retention-days: 7
