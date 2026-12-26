@@ -1,33 +1,60 @@
 --- a/scripts/build-planck-shim.py
 +++ b/scripts/build-planck-shim.py
-@@ -146,4 +146,8 @@
+@@ -146,4 +146,9 @@
      char product[24];
      bool ready;
 +    // Probe diagnostics are frozen before the first block I/O.
 +    bool probing, rtl9210, retry_port;
 +    uint32_t root, speed, attempt, opcode, cc, rem, evt_ep, portsc, sense;
 +    const char *stage;
++    uint32_t lun_status, lun_max, out_burst, out_mps, out_state;
  };
  
-@@ -327,4 +331,5 @@
+@@ -315,4 +320,18 @@
+     if (!poll_event(x, 32, &ev, 1000)) return false;
+     uint32_t cc = (ev.status >> 24) & 0xffu;
++    if (bmReq == 0xa1 && bReq == 0xfe && wLen == 1) {
++        // This optional BOT control read must finish on this device EP0.
++        uint32_t ep = (ev.ctrl >> 16) & 31u;
++        x->evt_ep = ep;
++        x->rem = ev.status & 0xffffffu;
++        uint64_t last = ep0->phys + (ep0->enq - 1) * sizeof(Trb);
++        if ((ev.ctrl >> 24) != slot || ep != 1 || (ev.ctrl & 4u) ||
++            (ev.param != last && ev.param != last - sizeof(Trb))) {
++            x->stage = "lun-event";
++            return false;
++        }
++        x->cc = cc;
++        if (cc != 1 || ev.param != last || x->rem != 0) return false;
++    }
+     if (cc != 1 && cc != 13) return false;
+     if (wLen > 0 && dir_in && buf) {
+@@ -327,4 +346,5 @@
      Ring *r = dir_in ? &x->bulk_in : &x->bulk_out;
      uint32_t dci = dir_in ? x->dci_in : x->dci_out;
 +    uint32_t expected_index = r->enq == r->size - 1 ? 0 : r->enq;
      dcache_civac(virt, len);
      ring_push(r, phys, len, (1u << 10) | (1u << 5));
-@@ -336,4 +341,20 @@
+@@ -336,4 +356,27 @@
      }
      uint32_t cc = (ev.status >> 24) & 0xffu;
 +    if (x->probing) {
 +        x->cc = cc;
 +        x->rem = ev.status & 0xffffffu;
 +        x->evt_ep = (ev.ctrl >> 16) & 31u;
++        if (!dir_in && cc != 1) {
++            uint8_t *out = x->arena_v + slot_dev_ctx_off(x->bot_slot) + x->dci_out * x->ctx_size;
++            dcache_civac(out, x->ctx_size);
++            x->out_state = *reinterpret_cast<volatile uint32_t *>(out) & 7u;
++            if (x->root && x->root <= x->max_ports)
++                x->portsc = mmio32(x->op, 0x400 + (x->root - 1) * 0x10);
++        }
 +        if ((ev.ctrl >> 24) != x->bot_slot || x->evt_ep != dci ||
 +            (ev.ctrl & 4u) || ev.param != r->phys + sizeof(Trb) * expected_index) {
 +            x->stage = "event-mismatch";
 +            return false;
 +        }
-+        // Only recover an exact, untransferred CBW during device discovery.
++        // Match the reported full CBW residue. Reset the port before another probe.
 +        if (!dir_in && len == 31 && x->rem == 31 && cc == 4 &&
 +            x->rtl9210 && x->attempt == 1 && !x->ready &&
 +            (x->opcode == 0x12 || x->opcode == 0 || x->opcode == 0x25)) {
@@ -36,44 +63,65 @@
 +    }
      if (cc != 1 && cc != 13) {
          planck_screen_muted = 0;
-@@ -355,4 +376,5 @@
+@@ -355,4 +398,5 @@
      uint64_t cbw_p = x->arena_p + kOffCtrlBuf;
      memset(cbw, 0, 64);
 +    if (x->probing) { x->stage = "CBW"; x->opcode = cdb[0]; x->cc = x->rem = x->evt_ep = 0; }
      uint32_t tag = ++x->bot_tag;
      cbw[0] = 'U'; cbw[1] = 'S'; cbw[2] = 'B'; cbw[3] = 'C';
-@@ -369,4 +391,5 @@
+@@ -369,4 +413,5 @@
          uint8_t *dbuf = x->arena_v + kOffDataBuf;
          uint64_t dphys = x->arena_p + kOffDataBuf;
 +        if (x->probing) x->stage = "data";
          if (!xhci_bulk(x, dir_in, dphys, dbuf, data_len)) { g_xhci_busy = false; return -2; }
      }
-@@ -375,4 +398,5 @@
+@@ -375,4 +420,5 @@
      uint64_t csw_p = x->arena_p + kOffCtrlBuf + 64;
      memset(csw, 0, 32);
 +    if (x->probing) x->stage = "CSW";
      if (!xhci_bulk(x, true, csw_p, csw, 13)) { g_xhci_busy = false; return -3; }
      g_xhci_busy = false;
-@@ -472,4 +496,5 @@
+@@ -472,4 +518,5 @@
  
      if (bot_intf < 0 || !ep_in || !ep_out) return false;
 +    x->stage = "set-config";
      if (!xhci_ctrl_xfer(x, slot, 0x00, 9, cfg_val, 0, 0, nullptr)) return false;
      if (bot_alt != 0) {
-@@ -478,4 +503,5 @@
+@@ -478,4 +525,10 @@
      }
  
++    // Limit only the host's OUT bursts on a fresh SS retry. The device and
++    // the IN endpoint keep their advertised settings and packet sizes.
++    if (x->rtl9210 && x->attempt == 2 && x->speed == 4 && bot_alt == 0 &&
++        ep_out == 0x02 && ep_in == 0x81 && mps_out == 1024 && mps_in == 1024 && burst_out == 15)
++        burst_out = 0;
 +    x->stage = "configure-ep";
      x->bot_slot = slot;
      x->dci_out = static_cast<uint32_t>(ep_out & 0xfu) * 2u;
-@@ -514,4 +540,6 @@
+@@ -514,4 +567,22 @@
      if (!xhci_cmd(x, x->arena_p + kOffInCtx, (12u << 10) | (slot << 24), &ev)) return false;
  
 +    x->probing = true;
++    x->out_mps = mps_out;
++    x->out_burst = burst_out;
++    x->lun_status = x->lun_max = x->out_state = 0;
 +    if (x->rtl9210) spin_us(1000000);
++    if (x->rtl9210 && x->speed == 4 && bot_alt == 0) {
++        x->stage = "get-max-lun";
++        x->cc = x->rem = x->evt_ep = x->opcode = 0;
++        uint8_t max_lun = 0;
++        bool ok = xhci_ctrl_xfer(x, slot, 0xa1, 0xfe, 0,
++                                static_cast<uint16_t>(bot_intf), 1, &max_lun);
++        x->lun_status = ok ? 1u : x->cc;
++        // A single-LUN device may STALL this class request. Do not issue
++        // further EP0 requests here or proceed on an ambiguous completion.
++        if (!ok && x->cc != 6) return false;
++        x->lun_max = ok ? max_lun : 0u;
++        if (x->lun_max > 15) { x->stage = "bad-lun"; return false; }
++    }
      uint8_t cdb_inq[6] = {0x12, 0, 0, 0, 36, 0};
      uint8_t inq[36] = {};
-@@ -522,11 +550,29 @@
+@@ -522,11 +593,29 @@
      memcpy(x->product, inq + 16, 16);
  
 -    for (int tries = 0; tries < 6; ++tries) {
@@ -107,13 +155,13 @@
 +        spin_us(100000);
      }
  
-@@ -545,4 +591,5 @@
+@@ -545,4 +634,5 @@
      x->total_blocks = static_cast<uint64_t>(last_lba) + 1ull;
      x->block_size = blk_sz;
 +    x->stage = "ready";
      x->ready = true;
      printf("PlanckXhciBlock: READY [%s %s] blocks=%llu blkSz=%u (~%llu MiB)\n",
-@@ -556,10 +603,18 @@
+@@ -556,10 +646,18 @@
                               uint32_t speed, uint32_t parent_slot, uint32_t parent_port,
                               int depth) {
 +    x->root = root_port;
@@ -132,7 +180,7 @@
 +    x->stage = "config-desc";
      uint8_t cfg_hdr[9] = {};
      if (!xhci_ctrl_xfer(x, slot, 0x80, 6, 0x0200, 0, 9, cfg_hdr)) return false;
-@@ -569,5 +624,8 @@
+@@ -569,5 +667,8 @@
      if (!xhci_ctrl_xfer(x, slot, 0x80, 6, 0x0200, 0, cfg_len, cfg)) return false;
  
 -    if (attach_bot_device(x, slot, cfg, cfg_len)) return true;
@@ -142,18 +190,20 @@
 +    if (x->rtl9210) return false;
  
      if (dev_desc[4] == 0x09 && depth < 3) {
-@@ -661,4 +719,10 @@
+@@ -661,4 +762,12 @@
  }
  
 +static void report_usb_probe(const XhciState *x) {
-+    printf("Planck USB V3 try=%u port=%u speed=%u rtl=%u stage=%s op=%02x cc=%u rem=%u ep=%u ps=%08x sense=%06x\n",
++    printf("Planck USB V4 try=%u port=%u speed=%u rtl=%u stage=%s op=%02x cc=%u rem=%u ep=%u ps=%08x sense=%06x\n",
 +           x->attempt, x->root, x->speed, x->rtl9210 ? 1u : 0u, x->stage ? x->stage : "controller",
 +           x->opcode, x->cc, x->rem, x->evt_ep, x->portsc, x->sense);
++    printf("Planck BOT V4 luncc=%u maxlun=%u mps=%u burst=%u outstate=%u\n",
++           x->lun_status, x->lun_max, x->out_mps, x->out_burst, x->out_state);
 +}
 +
  static bool xhci_bringup(XhciState *x) {
      memset(x, 0, sizeof(*x));
-@@ -754,5 +818,33 @@
+@@ -754,5 +863,33 @@
          if (!(ps & 2u)) continue;
          uint32_t speed = (ps >> 10) & 0xfu;
 +        x->attempt = 1;
@@ -187,13 +237,13 @@
 +        return enumerate_device(x, p, 0, speed, 0, 0, 0);
      }
      return false;
-@@ -1128,4 +1220,5 @@
+@@ -1128,4 +1265,5 @@
          if (!IOBlockStorageDevice::start(provider)) return false;
          if (!g_xhci.ready) {
 +            report_usb_probe(&g_xhci);
              printf("PlanckXhciBlock: start() skipped (no USB-C mass storage)\n");
              return false;
-@@ -1457,6 +1550,8 @@
+@@ -1457,6 +1595,8 @@
      printf("PlanckXhciBlock: early xHCI bringup starting...\n");
      if (!xhci_bringup(&g_xhci)) {
 +        report_usb_probe(&g_xhci);

@@ -89,14 +89,14 @@ jobs:
           set -euo pipefail
           test "$(git -C overlay rev-parse HEAD)" = "$GITHUB_SHA"
           patchfile="$GITHUB_WORKSPACE/overlay/.github/planck/rtl9210.patch"
-          test "$(shasum -a 256 "$patchfile" | cut -d' ' -f1)" = 68f1225d3851000919b5257c0942947a2fb053a9c7e2ef638f769406bb7b578d
+          test "$(shasum -a 256 "$patchfile" | cut -d' ' -f1)" = 1eef332d924111eb46d81406b9316a1f526549054780946dd196808352ad54c6
           git -C device apply --check --whitespace=error "$patchfile"
           git -C device apply --whitespace=error "$patchfile"
           python3 - <<'PY'
           from pathlib import Path
           from hashlib import sha256
           driver = Path('device/scripts/build-planck-shim.py')
-          assert sha256(driver.read_bytes()).hexdigest() == '125a5c097d213b32c8e29b28d2595c1303672807ab62309428082e8f470aeb63'
+          assert sha256(driver.read_bytes()).hexdigest() == '34eeb3fac1dcc9f4768db707748f3ea977c0e754cc14ec9bc3f95283443b1872'
           compile(driver.read_bytes(), str(driver), 'exec')
           # Pair with the factory Data volume already produced by the USB job.
           path = Path('device/configs/planck_defconfig')
@@ -150,7 +150,7 @@ jobs:
           assert (magic,cpu,kind) == (0xfeedfacf,0x100000c,2)
           assert count > 0 and 32 + size <= path.stat().st_size
           data = path.read_bytes()
-          assert b'Planck USB V3 try=' in data
+          assert b'Planck USB V4 try=' in data and b'Planck BOT V4 luncc=' in data
           assert b'441D2A55-8E97-4506-932B-426A2DC6D2A7' in data
           assert b'39D4B77E-F0FE-4EED-892B-689A8044C777' not in data
           print('Verified ARM64 MH_EXECUTE, USB probe and paired Data UUID')
