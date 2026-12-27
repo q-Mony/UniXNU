@@ -3,7 +3,7 @@ name: Planck USB storage probe (21H461)
 on:
   push:
     branches: [ci/planck-xnu-arm64]
-    paths: [.github/workflows/planck-xhci.yml, .github/planck/rtl9210.patch, .github/planck/log-diagnostic.patch, .github/planck/witness.patch]
+    paths: [.github/workflows/planck-xhci.yml, .github/planck/rtl9210.patch, .github/planck/log-diagnostic.patch, .github/planck/witness.patch, .github/planck/planck_timer.py]
 
 permissions:
   contents: read
@@ -39,6 +39,13 @@ jobs:
           repository: hacksynth/UniXNU-planck
           ref: a286de87e7fcc625876c106950911ccf691fb502
           path: device
+          persist-credentials: false
+      - name: Check out the ArmCpu revision pinned by the core
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/ArmCpu
+          ref: 7620b6517dd101e13467d1bf7eb27602ea6b2d2a
+          path: armcpu
           persist-credentials: false
       - name: Check out the USB driver patch for this revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -84,6 +91,13 @@ jobs:
             brew install --force-bottle unifdef
             echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
           fi
+      - name: Apply Planck timer selection and timer diagnostics to ArmCpu
+        run: |
+          set -euo pipefail
+          test "$(git -C armcpu rev-parse HEAD)" = 7620b6517dd101e13467d1bf7eb27602ea6b2d2a
+          test "$(git -C overlay rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -I -B overlay/.github/planck/planck_timer.py armcpu device/patches/drivers/armcpu-timer-intid.patch
+          shasum -a 256 armcpu/ArmCpu.cpp armcpu/ArmCpuSleep.h >> "$RUNNER_TEMP/report/inputs.txt"
       - name: Verify V5, add pre-frame status markers and bounded log writes
         run: |
           set -euo pipefail
@@ -138,13 +152,17 @@ jobs:
         run: |
           set -euo pipefail
           ./unixnu defconfig planck_defconfig -D "$GITHUB_WORKSPACE/device"
-          ./unixnu fetch -D "$GITHUB_WORKSPACE/device"
+          ./unixnu fetch -D "$GITHUB_WORKSPACE/device" --local-module "driver:ArmCpu=$GITHUB_WORKSPACE/armcpu"
           ./unixnu ipsw fetch KernelCache -D "$GITHUB_WORKSPACE/device"
       - name: Compile and prelink the ARM64 kernel
         working-directory: src
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: ./unixnu build kernel -D "$GITHUB_WORKSPACE/device"
+        run: |
+          set -euo pipefail
+          ./unixnu build kernel -D "$GITHUB_WORKSPACE/device" --local-module "driver:ArmCpu=$GITHUB_WORKSPACE/armcpu"
+          test out/planck/tree/drivers/ArmCpu/ArmCpu.cpp -ef "$GITHUB_WORKSPACE/armcpu/ArmCpu.cpp"
+          test "$(shasum -a 256 out/planck/tree/drivers/ArmCpu/ArmCpu.cpp | cut -d' ' -f1)" = 9c3a931a540887c4d800843d2f03a4df2edc1478e0103c68512824852e88d964
       - name: Check Mach-O architecture, type and digest
         working-directory: src
         run: |
@@ -163,6 +181,7 @@ jobs:
           assert b'Planck USB V4 try=' in data and b'Planck BOT V4 luncc=' in data
           assert b'PlanckLogStatus t=' in data and b'PlanckLogWorker create_rc=' in data
           assert b'PlanckV6 create=ok' in data and b'PlanckV6 tick=' in data
+          assert b'armcpu-timer-intid' in data
           assert b'441D2A55-8E97-4506-932B-426A2DC6D2A7' in data
           assert b'39D4B77E-F0FE-4EED-892B-689A8044C777' not in data
           print('Verified ARM64 MH_EXECUTE, USB probe and paired Data UUID')
