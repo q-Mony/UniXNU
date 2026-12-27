@@ -3,7 +3,7 @@ name: Planck USB storage probe (21H461)
 on:
   push:
     branches: [ci/planck-xnu-arm64]
-    paths: [.github/workflows/planck-xhci.yml, .github/planck/rtl9210.patch, .github/planck/log-diagnostic.patch]
+    paths: [.github/workflows/planck-xhci.yml, .github/planck/rtl9210.patch, .github/planck/log-diagnostic.patch, .github/planck/witness.patch]
 
 permissions:
   contents: read
@@ -84,7 +84,7 @@ jobs:
             brew install --force-bottle unifdef
             echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
           fi
-      - name: Verify V4, add boot log diagnostics and keep the existing Data volume
+      - name: Verify V5, add pre-frame status markers and bounded log writes
         run: |
           set -euo pipefail
           test "$(git -C overlay rev-parse HEAD)" = "$GITHUB_SHA"
@@ -97,11 +97,16 @@ jobs:
           test "$(shasum -a 256 "$logfix" | cut -d' ' -f1)" = 10159ff8e40ddb01a96fbc3617f2807cd9c5eaac162a3ceb149961a5f5704f0e
           git -C device apply --check --whitespace=error "$logfix"
           git -C device apply --whitespace=error "$logfix"
+          test "$(shasum -a 256 device/scripts/build-planck-shim.py | cut -d' ' -f1)" = 6c358f8e5f445bec68c8c169e17265bbff150d6b10c1d51ec9a7d372e6fc84f3
+          witness="$GITHUB_WORKSPACE/overlay/.github/planck/witness.patch"
+          test "$(shasum -a 256 "$witness" | cut -d' ' -f1)" = 44454cc08cd7156b2fece4fa16f1c8db19cff1df3d7d8cb2c8c7b14de5696e8a
+          git -C device apply --check --whitespace=error "$witness"
+          git -C device apply --whitespace=error "$witness"
           python3 - <<'PY'
           from pathlib import Path
           from hashlib import sha256
           driver = Path('device/scripts/build-planck-shim.py')
-          assert sha256(driver.read_bytes()).hexdigest() == '6c358f8e5f445bec68c8c169e17265bbff150d6b10c1d51ec9a7d372e6fc84f3'
+          assert sha256(driver.read_bytes()).hexdigest() == 'fb8e1ffa18e488fc68d121b06e6096fd2fa7d5796ec5f12796ec6f457ed387ef'
           compile(driver.read_bytes(), str(driver), 'exec')
           # Pair with the factory Data volume already produced by the USB job.
           path = Path('device/configs/planck_defconfig')
@@ -157,6 +162,7 @@ jobs:
           data = path.read_bytes()
           assert b'Planck USB V4 try=' in data and b'Planck BOT V4 luncc=' in data
           assert b'PlanckLogStatus t=' in data and b'PlanckLogWorker create_rc=' in data
+          assert b'PlanckV6 create=ok' in data and b'PlanckV6 tick=' in data
           assert b'441D2A55-8E97-4506-932B-426A2DC6D2A7' in data
           assert b'39D4B77E-F0FE-4EED-892B-689A8044C777' not in data
           print('Verified ARM64 MH_EXECUTE, USB probe and paired Data UUID')

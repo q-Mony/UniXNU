@@ -1,0 +1,217 @@
+--- a/scripts/build-planck-shim.py
++++ b/scripts/build-planck-shim.py
+@@ -986,6 +986,17 @@
+ static uint32_t g_bootlog_write_failures = 0;
+ static uint32_t g_bootlog_lock_skips = 0;
+ 
++// One periodic worker owns the next data sector and backoff state. Keep
++// g_bootlog_flushed tied to a complete, terminated prefix of the log.
++static uint32_t g_bootlog_resume_sector = 0;
++static uint32_t g_bootlog_next_delay = 0;
++static uint32_t g_bootlog_wait_polls = 0;
++static bool bootlog_retry_due() {
++    if (!g_bootlog_wait_polls) return true;
++    --g_bootlog_wait_polls;
++    return false;
++}
++
+ // Called before taking the storage lock. Use the existing log buffer and flush path.
+ // Counts describe previous attempts. An unavailable sink cannot confirm thread liveness.
+ static void bootlog_pending_status(uint32_t secs) {
+@@ -1009,6 +1020,63 @@
+ }
+ // END PlanckLogStatus
+ 
++// BEGIN V6 witness
++// Lock-free, allocation-free pre-frame markers, sampled by the existing timer dot.
++// No text, console lock, storage traffic or change to the console mute setting.
++extern "C" volatile int native_legacy_client_pid;
++extern "C" volatile int native_legacy_client_status;
++extern "C" volatile uint32_t native_legacy_swap_validation_reason;
++extern "C" volatile uint64_t native_legacy_transfer_bytes;
++extern "C" volatile uint32_t native_legacy_vsync_count;
++static uint32_t planck_v6_created = 0;       // 1 success, 2 failure, 3 no sink
++static uint32_t planck_v6_worker_entered = 0;
++static uint32_t planck_v6_checkpoint = 0;    // 1 stored, 2 failed, 3 busy, 4 no progress
++static uint32_t planck_v6_last_poll = 0;     // 1 stored, 2 failed, 3 busy, 4 no progress, 5 active
++static uint32_t planck_v6_finished = 0;
++static void planck_witness_frame(uint32_t pulse) {
++    if (__atomic_load_n(&planck_v6_finished, __ATOMIC_RELAXED)) return;
++    if (native_legacy_presented_generation || native_legacy_retired_frames ||
++        (native_legacy_transfer_calls && native_legacy_transfer_status == 0 && native_legacy_transfer_bytes)) {
++        __atomic_store_n(&planck_v6_finished, 1u, __ATOMIC_RELAXED);
++        return;
++    }
++    // A request may mute the console before a transfer. Stop as soon as an actual copy is observed.
++    const uint64_t base = native_legacy_gop_virtual;
++    const uint32_t width = native_legacy_gop_width, height = native_legacy_gop_height;
++    const uint64_t size = native_legacy_gop_bytes;
++    if (!base || (base & 3u) || width < 168u || width > 8192u || height < 64u || height > 8192u) return;
++    const uint64_t stride = size / height / 4u;
++    if (stride < width || stride > 16384u || size < 48u * stride * 4u || base > UINT64_MAX - size) return;
++    const uint32_t gray = 0xff505050u, amber = 0xffff8000u, yellow = 0xffffff00u;
++    const uint32_t green = 0xff00ff00u, cyan = 0xff00ffffu, red = 0xffff0000u, violet = 0xffc000ffu;
++    const uint32_t phase = __atomic_load_n(&planck_v6_created, __ATOMIC_RELAXED);
++    const uint32_t entered = __atomic_load_n(&planck_v6_worker_entered, __ATOMIC_RELAXED);
++    const uint32_t wake = planck_hb_secs;
++    const uint32_t check = __atomic_load_n(&planck_v6_checkpoint, __ATOMIC_RELAXED);
++    const uint32_t poll = __atomic_load_n(&planck_v6_last_poll, __ATOMIC_RELAXED);
++    const uint32_t clients = native_legacy_client_calls;
++    const uint32_t swaps = native_legacy_swap_validation_calls;
++    const uint32_t cells[7] = {
++        pulse,
++        phase == 3u ? violet : phase == 2u ? red : wake ? ((wake & 1u) ? cyan : green) :
++            entered ? amber : phase == 1u ? yellow : gray,
++        check == 1u ? green : check == 2u ? red : check == 3u ? amber : check == 4u ? violet : gray,
++        poll == 1u ? green : poll == 2u ? red : poll == 3u ? amber : poll == 4u ? violet : poll == 5u ? yellow : gray,
++        !clients ? gray : native_legacy_client_status != 0 ? red : clients == 1u ? yellow : cyan,
++        !swaps ? gray : native_legacy_swap_validation_result ? green : red,
++        !native_legacy_transfer_calls ? gray : native_legacy_transfer_status ? red : amber
++    };
++    volatile uint32_t *fb = reinterpret_cast<volatile uint32_t *>(base);
++    for (uint32_t y = 32u; y < 48u; ++y) {
++        volatile uint32_t *row = fb + static_cast<uint64_t>(y) * stride;
++        for (uint32_t i = 0; i < 7u; ++i)
++            for (uint32_t dx = 0; dx < 16u; ++dx) row[8u + 24u * i + dx] = cells[i];
++    }
++    __asm__ volatile("dsb sy" ::: "memory");
++}
++// END V6 witness
++
++
+ static void bootlog_flush_locked(bool force_sync) {
+     if (!g_bootlog_start_lba || !g_xhci.ready || g_bootlog_in_flush) return;
+     g_bootlog_in_flush = true;
+@@ -1018,6 +1086,15 @@
+     uint32_t prev = g_bootlog_flushed;
+     if (cur > prev || (force_sync && prev == 0)) {
+         uint32_t s_begin = prev / 512u;
++        const bool worker = !force_sync && g_bootlog_gate != nullptr;
++        if (worker) {
++            if (g_bootlog_resume_sector > s_begin && g_bootlog_resume_sector <= cur / 512u)
++                s_begin = g_bootlog_resume_sector;
++            // At most four 4 KiB transfers per poll, including the marker.
++            // A successful short batch is independently readable on disk.
++            const uint32_t end = (s_begin + 32u) * 512u - 24u;
++            if (cur > end) cur = end;
++        }
+         uint32_t tail_end = cur + 24u;
+         if (tail_end > max_bytes) tail_end = max_bytes;
+         uint32_t s_end = (tail_end + 511u) / 512u;
+@@ -1048,8 +1125,21 @@
+             }
+             s += chunk;
+         }
+-        // A failed transfer leaves the previous flush position pending for the next poll.
++        if (worker && s != s_end) {
++            // Preserve complete data sectors only. A split marker may need
++            // rewriting, even with the same log length on the next attempt.
++            g_bootlog_resume_sector = s < cur / 512u ? s : cur / 512u;
++            // First failure retries on the next poll, then skip 1/3/7/15 polls.
++            g_bootlog_wait_polls = g_bootlog_next_delay;
++            if (g_bootlog_next_delay < 15u)
++                g_bootlog_next_delay = 2u * g_bootlog_next_delay + 1u;
++        }
+         if (s == s_end) {
++            if (worker) {
++                g_bootlog_resume_sector = 0;
++                g_bootlog_next_delay = 0;
++                g_bootlog_wait_polls = 0;
++            }
+             g_bootlog_flushed = cur;
+             g_bootlog_last_flush_abs = mach_absolute_time();
+         }
+@@ -1136,6 +1226,7 @@
+ }
+ 
+ static void planck_bootlog_flusher(void *, wait_result_t) {
++    __atomic_store_n(&planck_v6_worker_entered, 1u, __ATOMIC_RELAXED);
+     uint32_t secs = 0;
+     clock_interval_to_absolutetime_interval(15, kSecondScale, &g_stuck_warn_abs);
+     clock_interval_to_absolutetime_interval(22, kSecondScale, &g_stuck_panic_abs);
+@@ -1145,6 +1236,21 @@
+         ++secs;
+         bool on_sec = true;
+         planck_hb_secs = secs;
++        if (secs == 1u || secs == 3u || secs == 6u || secs == 12u || secs == 20u ||
++            secs == 30u || secs == 45u || secs == 60u || (secs % 60u) == 0u) {
++            printf("PlanckV6 tick=%u check=%u poll=%u io=%u cli=%u pid=%d cs=0x%x vs=%u "
++                   "swap=%u acc=%u why=%u xfer=%u xs=0x%x bytes=%llu ret=%u pres=%u frames=%u mute=%u\n",
++                   secs, __atomic_load_n(&planck_v6_checkpoint, __ATOMIC_RELAXED),
++                   __atomic_load_n(&planck_v6_last_poll, __ATOMIC_RELAXED),
++                   planck_xhci_io_count, native_legacy_client_calls, native_legacy_client_pid,
++                   static_cast<unsigned>(native_legacy_client_status), native_legacy_vsync_count,
++                   native_legacy_swap_validation_calls, native_legacy_swap_validation_result,
++                   native_legacy_swap_validation_reason, native_legacy_transfer_calls,
++                   static_cast<unsigned>(native_legacy_transfer_status),
++                   static_cast<unsigned long long>(native_legacy_transfer_bytes),
++                   native_legacy_retirement_calls, native_legacy_presented_generation,
++                   native_legacy_retired_frames, static_cast<unsigned>(planck_screen_muted));
++        }
+         planck_hb_last_abs = mach_absolute_time();
+         uint32_t alive_col = (secs & 1u) ? 0xff00ff00u : 0xff00ffffu;
+         planck_draw_dot(alive_col);
+@@ -1196,14 +1302,21 @@
+             }
+         }
+         if ((secs % 3u) == 0u && g_bootlog_gate && g_bootlog_start_lba &&
+-            __atomic_load_n(&g_bootlog_len, __ATOMIC_ACQUIRE) > g_bootlog_flushed) {
++            __atomic_load_n(&g_bootlog_len, __ATOMIC_ACQUIRE) > g_bootlog_flushed &&
++            __atomic_load_n(&planck_v6_checkpoint, __ATOMIC_ACQUIRE) != 0u && bootlog_retry_due()) {
+             bootlog_pending_status(secs);
+             planck_hb_in_gate = 1;
+             if (IOLockTryLock(g_bootlog_gate)) {
+                 planck_draw_dot(0xffffff00u);
+                 planck_gate_phase = 3;
+                 planck_draw_dot2(0xff80c0ffu);
++                __atomic_store_n(&planck_v6_last_poll, 5u, __ATOMIC_RELAXED);
++                const uint32_t previous = g_bootlog_flushed;
++                const uint32_t errors = __atomic_load_n(&g_bootlog_write_failures, __ATOMIC_RELAXED);
+                 bootlog_flush_locked(false);
++                const uint32_t outcome = g_bootlog_flushed > previous ? 1u :
++                    (__atomic_load_n(&g_bootlog_write_failures, __ATOMIC_RELAXED) != errors ? 2u : 4u);
++                __atomic_store_n(&planck_v6_last_poll, outcome, __ATOMIC_RELAXED);
+                 planck_gate_phase = 0;
+                 planck_draw_dot2(0xff000080u);
+                 IOLockUnlock(g_bootlog_gate);
+@@ -1211,6 +1324,7 @@
+                 planck_draw_dot(alive_col);
+             } else {
+                 __atomic_fetch_add(&g_bootlog_lock_skips, 1u, __ATOMIC_RELAXED);
++                __atomic_store_n(&planck_v6_last_poll, 3u, __ATOMIC_RELAXED);
+                 // USB gate busy: show orange dot instead of blocking flusher/watchdog!
+                 planck_draw_dot(0xffff8000u);
+             }
+@@ -1231,6 +1345,7 @@
+ extern "C" volatile uint32_t planck_gate_phase = 0;
+ 
+ extern "C" void planck_draw_dot_at(uint32_t x0, uint32_t argb) {
++    if (x0 == 48u) planck_witness_frame(argb);
+     if (planck_screen_muted) return;
+     uint64_t v = native_legacy_gop_virtual;
+     uint32_t w = native_legacy_gop_width;
+@@ -1325,8 +1440,24 @@
+             if (result == KERN_SUCCESS) {
+                 thread_deallocate(thr);
+             }
++            __atomic_store_n(&planck_v6_created, result == KERN_SUCCESS ? 1u : 2u, __ATOMIC_RELAXED);
+             printf("PlanckLogWorker create_rc=%d\n", (int)result);
++            // Record worker creation without requiring the worker to take its first turn.
++            const char *mark = result == KERN_SUCCESS ? "\nPlanckV6 create=ok\n" : "\nPlanckV6 create=failed\n";
++            for (; *mark; ++mark) planck_bootlog_putc(*mark, 0);
++            if (IOLockTryLock(gate)) {
++                const uint32_t previous = g_bootlog_flushed;
++                const uint32_t errors = __atomic_load_n(&g_bootlog_write_failures, __ATOMIC_RELAXED);
++                bootlog_flush_locked(false);
++                const uint32_t outcome = g_bootlog_flushed > previous ? 1u :
++                    (__atomic_load_n(&g_bootlog_write_failures, __ATOMIC_RELAXED) != errors ? 2u : 4u);
++                __atomic_store_n(&planck_v6_checkpoint, outcome, __ATOMIC_RELEASE);
++                IOLockUnlock(gate);
++            } else {
++                __atomic_store_n(&planck_v6_checkpoint, 3u, __ATOMIC_RELEASE);
++            }
+         } else {
++            __atomic_store_n(&planck_v6_created, 3u, __ATOMIC_RELAXED);
+             printf("PlanckLogWorker no_log_target\n");
+         }
+         setProperty("device-type", "Generic");
