@@ -1,0 +1,251 @@
+--- a/scripts/build-planck-display.py
++++ b/scripts/build-planck-display.py
+@@ -494,6 +494,9 @@
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOWorkLoop.h>
++#include <IOKit/IOCommandGate.h>
++#include <kern/clock.h>
++#include <kern/sched_prim.h>
+ #include <IOKit/IOTimerEventSource.h>
+ #include <IOKit/pwr_mgt/IOPMPowerSource.h>
+ #include <kern/thread.h>
+@@ -1589,8 +1592,41 @@
+ }
+ 
+ extern "C" void planck_v7_status(unsigned, unsigned);
++// BEGIN V8 policy
++// This board publishes one built-in touchscreen. Only the original callback
++// owns the timer. The recovery path reads the same physical devices, serially.
++struct V8InputStats {
++    unsigned primary, rescue, iterations, active, tries, skipped, armErrors, lastArm;
++    unsigned stage, packets, reports, reportErrors, buttons, buttonErrors;
++};
++static V8InputStats v8Stats;
++static inline unsigned v8Load(unsigned *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
++static inline void v8Store(unsigned *p, unsigned x) { __atomic_store_n(p, x, __ATOMIC_RELEASE); }
++static inline void v8Inc(unsigned *p) { __atomic_fetch_add(p, 1u, __ATOMIC_RELAXED); }
++// END V8 policy
++// A separate wake event lets a running heartbeat wake a stranded timeout.
++// The storage thread never takes the input gate or performs an HID operation.
++static unsigned v8WakeEvent;
++extern "C" __attribute__((noinline)) void planck_v8_heartbeat(unsigned now) {
++    static unsigned lastIterations, lastPrimary, prevRescue, lastReports;
++    unsigned loops = v8Load(&v8Stats.iterations), primary = v8Load(&v8Stats.primary);
++    unsigned rescues = v8Load(&v8Stats.rescue), reports = v8Load(&v8Stats.reports);
++    if (loops == lastIterations && primary == lastPrimary)
++        (void)thread_wakeup((event_t)&v8WakeEvent);
++    bool transition = (rescues == 0) != (prevRescue == 0) || (!lastReports && reports);
++    if (now == 1u || transition || (now <= 180u ? now % 5u == 0u : now % 30u == 0u)) {
++        printf("PlanckV8 input t=%u primary=%u aux=%u loops=%u tries=%u skip=%u stage=%u armErr=%u/%x pkt=%u reports=%u/%u buttons=%u/%u swap=%u\n",
++               now, primary, rescues, loops, v8Load(&v8Stats.tries), v8Load(&v8Stats.skipped),
++               v8Load(&v8Stats.stage), v8Load(&v8Stats.armErrors), v8Load(&v8Stats.lastArm),
++               v8Load(&v8Stats.packets), reports, v8Load(&v8Stats.reportErrors),
++               v8Load(&v8Stats.buttons), v8Load(&v8Stats.buttonErrors), native_legacy_swap_validation_calls);
++    }
++    lastIterations = loops; lastPrimary = primary; prevRescue = rescues; lastReports = reports;
++}
++
+ class PlanckHidInput : public IOHIDDevice {
+     OSDeclareDefaultStructors(PlanckHidInput)
++    IOCommandGate *v8Gate = nullptr;
+     IOWorkLoop *inputLoop = nullptr;
+     IOTimerEventSource *timer = nullptr;
+     IOTimerEventSource *touchTimer = nullptr;
+@@ -1786,6 +1822,7 @@
+             report[1 + s * 6 + 1] = static_cast<uint8_t>(200u + s);
+         }
+         report[1 + PLANCK_TOUCH_FINGERS * 6] = static_cast<uint8_t>(slot);
++        v8Inc(&v8Stats.reports);
+         IOReturn rc = sendBytes(report, sizeof(report));
+         if (rc == kIOReturnSuccess) {
+             for (unsigned j = 0; j < PLANCK_TOUCH_FINGERS; ++j) {
+@@ -1796,12 +1833,9 @@
+         return rc;
+     }
+ 
+-    static void touchTick(OSObject *owner, IOTimerEventSource *source) {
+-        PlanckHidInput *self = OSDynamicCast(PlanckHidInput, owner);
+-        if (!self || !source) return;
++    __attribute__((noinline)) static unsigned readInputs(PlanckHidInput *self) {
+         if (!self->cachedDriver) {
+-            source->setTimeoutMS(100);
+-            return;
++            return 100u;
+         }
+         if (!self->touchInited) {
+             self->touchInited = true;
+@@ -1812,9 +1846,10 @@
+             self->btnReady = planck_spmi::init();
+         }
+         if (!self->touchReady && !self->btnReady) {
+-            return;
++            return 0u;
+         }
+         if (self->btnReady && ((self->btnPollDiv++ % 3u) == 0u)) {
++            v8Store(&v8Stats.stage, 3u);
+             uint8_t raw = planck_spmi::poll_mask();
+             if (raw == self->btnRawPrev) {
+                 if (self->btnStable < 2u) self->btnStable++;
+@@ -1826,7 +1861,10 @@
+                 self->hwBtnMask = raw;
+                 if (raw != 0u) self->unlockDone = true;
+                 uint8_t rep[2] = { 2u, static_cast<uint8_t>(self->homeBit | self->hwBtnMask) };
++                v8Store(&v8Stats.stage, 6u);
+                 IOReturn brc = self->sendBytes(rep, sizeof(rep));
++                v8Inc(&v8Stats.buttons);
++                if (brc != kIOReturnSuccess) v8Inc(&v8Stats.buttonErrors);
+                 self->btnEvCount++;
+                 if (self->btnEvCount <= 40u || (self->btnEvCount % 20u) == 0u) {
+                     printf("PlanckBtn: ev #%u mask=0x%x (pwr=%u vol+=%u vol-=%u) rc=0x%x\n",
+@@ -1836,8 +1874,7 @@
+             }
+         }
+         if (!self->touchReady) {
+-            source->setTimeoutMS(16);
+-            return;
++            return 16u;
+         }
+         planck_touch::g_poll_count++;
+         if ((planck_touch::g_poll_count % 1500u) == 0u && planck_touch::g_stat_prints < 12u) {
+@@ -1853,13 +1890,17 @@
+             uint8_t n = 0;
+             int ids[PLANCK_TOUCH_FINGERS];
+             uint16_t xs[PLANCK_TOUCH_FINGERS], ys[PLANCK_TOUCH_FINGERS];
++            v8Store(&v8Stats.stage, 4u);
+             if (planck_touch::poll_frame(&n, ids, xs, ys)) {
+                 if (!planck_edge::g_trace_real) {
+                     planck_edge::g_trace_real = 1;
+                     dumpDriverState(self->cachedDriver);
+                 }
+                 if (n > 0) self->unlockDone = true; // Real user touch cancels synthetic unlock
++                v8Store(&v8Stats.stage, 5u);
++                v8Inc(&v8Stats.packets);
+                 IOReturn rc = self->sendMultiTouch(n, ids, xs, ys);
++                if (rc != kIOReturnSuccess) v8Inc(&v8Stats.reportErrors);
+                 planck_touch::g_ev_count++;
+                 if (planck_touch::g_ev_count <= 6 || (planck_touch::g_ev_count % 200) == 0) {
+                     printf("PlanckTouch: ev #%u n=%u f0=(id=%d x=%u y=%u) rc=0x%x edge=%u/%u swap=%u\n",
+@@ -1872,8 +1913,79 @@
+                 }
+             }
+         }
+-        source->setTimeoutMS(8);
+-    }
++        return 8u;
++    }
++// END V8 read
++// BEGIN V8 gated
++    static void touchTick(OSObject *owner, IOTimerEventSource *source) {
++        PlanckHidInput *self = OSDynamicCast(PlanckHidInput, owner);
++        if (!self || !source || self->isInactive()) return;
++        unsigned delay = 8u;
++        // handleReport may drop a gate. Do not enter the same hardware path twice.
++        if (!__atomic_exchange_n(&v8Stats.active, 1u, __ATOMIC_ACQUIRE)) {
++            v8Store(&v8Stats.stage, 1u);
++            delay = readInputs(self);
++            v8Store(&v8Stats.stage, 0u);
++            v8Inc(&v8Stats.primary);
++            v8Store(&v8Stats.active, 0u);
++        }
++        if (delay) {
++            const IOReturn ret = source->setTimeoutMS(delay);
++            v8Store(&v8Stats.lastArm, static_cast<unsigned>(ret));
++            if (ret != kIOReturnSuccess) v8Inc(&v8Stats.armErrors);
++        }
++    }
++    struct V8Poll { unsigned observed, delay; };
++    static __attribute__((noinline)) IOReturn tryPoll(OSObject *owner, void *arg, void *, void *, void *) {
++        auto *self = static_cast<PlanckHidInput *>(owner);
++        auto *request = static_cast<V8Poll *>(arg);
++        if (self->isInactive() || request->observed != v8Load(&v8Stats.primary)) return kIOReturnNotReady;
++        if (__atomic_exchange_n(&v8Stats.active, 1u, __ATOMIC_ACQUIRE)) return kIOReturnBusy;
++        if (!self->cachedDriver || !self->touchInited || !self->btnInited ||
++            (!self->touchReady && !self->btnReady)) {
++            v8Store(&v8Stats.active, 0u);
++            return kIOReturnNotReady;
++        }
++        v8Store(&v8Stats.stage, 2u);
++        request->delay = readInputs(self);
++        v8Inc(&v8Stats.rescue);
++        v8Store(&v8Stats.stage, 0u);
++        v8Store(&v8Stats.active, 0u);
++        return kIOReturnSuccess;
++    }
++    __attribute__((noinline)) unsigned rescueStep(unsigned &previous, unsigned &stale) {
++        unsigned current = v8Load(&v8Stats.primary);
++        if (current != previous) {
++            previous = current;
++            stale = 0u;
++            return 250u;
++        }
++        if (stale < 2u) ++stale;
++        if (stale < 2u || !current || !v8Gate || isInactive()) return 250u;
++        V8Poll request = {current, 250u};
++        v8Inc(&v8Stats.tries);
++        IOReturn result = v8Gate->attemptAction(&PlanckHidInput::tryPoll, &request);
++        if (result != kIOReturnSuccess) {
++            v8Inc(&v8Stats.skipped);
++            return result == kIOReturnNotReady ? 250u : 50u;
++        }
++        return (request.delay == 8u || request.delay == 16u) ? request.delay : 250u;
++    }
++// END V8 gated
++    static void rescueThread(void *context, wait_result_t) {
++        auto *self = static_cast<PlanckHidInput *>(context);
++        unsigned previous = 0, stale = 0;
++        while (!self->isInactive()) {
++            v8Inc(&v8Stats.iterations);
++            unsigned delay = self->rescueStep(previous, stale);
++            if (assert_wait_timeout((event_t)&v8WakeEvent, THREAD_UNINT, delay, kMillisecondScale) == THREAD_WAITING)
++                (void)thread_block(THREAD_CONTINUE_NULL);
++            else IOSleep(250);
++        }
++        self->release();
++        (void)thread_terminate(current_thread());
++    }
++// END V8 worker
+ 
+     static void tick(OSObject *owner, IOTimerEventSource *source) {
+         PlanckHidInput *self = OSDynamicCast(PlanckHidInput, owner);
+@@ -2021,6 +2133,22 @@
+             touchTimer = IOTimerEventSource::timerEventSource(this, &PlanckHidInput::touchTick);
+             if (touchTimer && inputLoop->addEventSource(touchTimer) == kIOReturnSuccess) {
+                 touchTimer->setTimeoutMS(500);
++                v8Gate = IOCommandGate::commandGate(this);
++                if (v8Gate && inputLoop->addEventSource(v8Gate) == kIOReturnSuccess) {
++                    thread_t helper = nullptr;
++                    retain();
++                    kern_return_t result = kernel_thread_start(&PlanckHidInput::rescueThread, this, &helper);
++                    if (result == KERN_SUCCESS) thread_deallocate(helper);
++                    else {
++                        inputLoop->removeEventSource(v8Gate);
++                        OSSafeReleaseNULL(v8Gate);
++                        release();
++                    }
++                    printf("PlanckV8 input helper rc=%d\n", (int)result);
++                } else {
++                    OSSafeReleaseNULL(v8Gate);
++                    printf("PlanckV8 input gate unavailable\n");
++                }
+             } else {
+                 OSSafeReleaseNULL(touchTimer);
+             }
+--- a/scripts/build-planck-shim.py
++++ b/scripts/build-planck-shim.py
+@@ -1221,6 +1221,7 @@
+ static uint64_t g_stuck_warn_abs = 0;
+ static uint64_t g_stuck_panic_abs = 0;
+ 
++extern "C" void planck_v8_heartbeat(unsigned);
+ // BEGIN V7 worker
+ extern "C" void planck_v7_status(unsigned, unsigned);
+ extern "C" void planck_v7_tasks(unsigned);
+@@ -1255,6 +1256,7 @@
+         ++secs;
+         bool on_sec = true;
+         planck_hb_secs = secs;
++        planck_v8_heartbeat(secs);
+         if (secs == 1u || secs == 3u || secs == 6u || secs == 12u || secs == 20u ||
+             secs == 30u || secs == 45u || secs == 60u || (secs % 60u) == 0u) {
+             printf("PlanckV6 tick=%u check=%u poll=%u io=%u cli=%u pid=%d cs=0x%x vs=%u "

@@ -3,7 +3,7 @@ name: Planck USB storage probe (21H461)
 on:
   push:
     branches: [ci/planck-xnu-arm64]
-    paths: [.github/workflows/planck-xhci.yml, .github/planck/rtl9210.patch, .github/planck/log-diagnostic.patch, .github/planck/witness.patch, .github/planck/planck_timer.py, .github/planck/sync-gop.patch, .github/planck/sync-board.patch]
+    paths: [.github/workflows/planck-xhci.yml, .github/planck/rtl9210.patch, .github/planck/log-diagnostic.patch, .github/planck/witness.patch, .github/planck/planck_timer.py, .github/planck/sync-gop.patch, .github/planck/sync-board.patch, .github/planck/input.patch]
 
 permissions:
   contents: read
@@ -155,6 +155,11 @@ jobs:
           test "$(shasum -a 256 gop/NativeLegacyDisplay.cpp | cut -d' ' -f1)" = c3ef2873d2c6abacc5dde35c092fdce8bb5bebc0aee2a768368b29fe62070493
           test "$(shasum -a 256 device/scripts/build-planck-display.py | cut -d' ' -f1)" = ef715037c824529700560b26ea7b8e6fe42480372fd1d1058de595deafc35855
           test "$(shasum -a 256 device/scripts/build-planck-shim.py | cut -d' ' -f1)" = 9bfcb7d7599dd465d420927e7b6cca91586c8a5710e963dd3b879b81a12698bb
+          test "$(shasum -a 256 "$patchdir/input.patch" | cut -d' ' -f1)" = 82d2ae600ab21080da1c9696b5c255f96e3706f203926f19abdaac031362593b
+          git -C device apply --check --whitespace=error "$patchdir/input.patch"
+          git -C device apply --whitespace=error "$patchdir/input.patch"
+          test "$(shasum -a 256 device/scripts/build-planck-display.py | cut -d' ' -f1)" = 8fe255f0a8a685f810fec98db7160c07f792536c9e76f96817bba788646eb183
+          test "$(shasum -a 256 device/scripts/build-planck-shim.py | cut -d' ' -f1)" = e8ca217ff0a4d80bf7edf938f8287ac26aa4f15438f765259e4facfad3914374
           python3 -I -B -m py_compile device/scripts/build-planck-display.py device/scripts/build-planck-shim.py
           shasum -a 256 gop/NativeLegacyDisplay.cpp device/scripts/build-planck-display.py device/scripts/build-planck-shim.py >> "$RUNNER_TEMP/report/inputs.txt"
       - name: Prepare the merged board source series
@@ -208,6 +213,7 @@ jobs:
           assert b'PlanckLogStatus t=' in data and b'PlanckLogWorker create_rc=' in data
           assert b'PlanckV6 create=ok' in data and b'PlanckV6 tick=' in data
           assert b'armcpu-timer-intid' in data
+          assert b'PlanckV8 input t=' in data and b'PlanckV8 input helper rc=' in data
           assert all(tag in data for tag in (b'PlanckV7 sync src=', b'PlanckV7 flow src=', b'PlanckV7 task t=',
                     b'PlanckV7 th t=', b'PlanckV7 worker rc=', b'PlanckV7 sampled t='))
           assert b'441D2A55-8E97-4506-932B-426A2DC6D2A7' in data
