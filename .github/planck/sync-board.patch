@@ -1,0 +1,194 @@
+--- a/scripts/build-planck-display.py
++++ b/scripts/build-planck-display.py
+@@ -1588,6 +1588,7 @@
+            en_reg, ctl_v, new_ctl, w1 ? 1u : 0u, w2 ? 1u : 0u, w3 ? 1u : 0u);
+ }
+ 
++extern "C" void planck_v7_status(unsigned, unsigned);
+ class PlanckHidInput : public IOHIDDevice {
+     OSDeclareDefaultStructors(PlanckHidInput)
+     IOWorkLoop *inputLoop = nullptr;
+@@ -1841,6 +1842,8 @@
+         planck_touch::g_poll_count++;
+         if ((planck_touch::g_poll_count % 1500u) == 0u && planck_touch::g_stat_prints < 12u) {
+             planck_touch::g_stat_prints++;
++            if (planck_touch::g_stat_prints == 4u || planck_touch::g_stat_prints == 6u || planck_touch::g_stat_prints == 9u || planck_touch::g_stat_prints == 12u)
++                planck_v7_status(2u, planck_touch::g_poll_count);
+             printf("PlanckTouch: stat polls=%u ints=%u raw=%u evs=%u g125=%u ios=0x%x\n",
+                    planck_touch::g_poll_count, planck_touch::g_int_count, planck_touch::g_raw_count,
+                    planck_touch::g_ev_count, planck_touch::rd32(planck_touch::g_gpio125 + 4) & 1u,
+@@ -1864,6 +1867,8 @@
+                            n ? xs[0] : 0u, n ? ys[0] : 0u, (unsigned)rc,
+                            planck_edge::g_contacts_edge, planck_edge::g_contacts_begun,
+                            native_legacy_swap_validation_calls);
++                    if (planck_touch::g_ev_count == 1u || planck_touch::g_ev_count == 200u || planck_touch::g_ev_count == 600u)
++                        planck_v7_status(3u, planck_touch::g_ev_count);
+                 }
+             }
+         }
+@@ -2649,7 +2654,39 @@
+ }
+ void native_legacy_frame_colors_observed(const uint32_t *, const uint64_t *, uint64_t) {}
+ void native_legacy_swap_stage(unsigned) {}
+-void native_legacy_vsync_observed(unsigned kind, unsigned) {
++// BEGIN V7 counts
++// These are advisory per-event counters, sampled off the display work loop.
++static unsigned v7_counts[32], v7_values[32];
++static inline unsigned v7_read(unsigned i) { return __atomic_load_n(&v7_counts[i], __ATOMIC_RELAXED); }
++static inline unsigned v7_last(unsigned i) { return __atomic_load_n(&v7_values[i], __ATOMIC_RELAXED); }
++__attribute__((noinline)) void planck_v7_note(unsigned kind, unsigned value) {
++    if (kind >= 32u) return;
++    __atomic_store_n(&v7_values[kind], value, __ATOMIC_RELAXED);
++    __atomic_fetch_add(&v7_counts[kind], 1u, __ATOMIC_RELAXED);
++    // Preserve transient failures even after a subsequent successful wake.
++    if ((kind == 14u || kind == 18u) && value != 0u) {
++        __atomic_store_n(&v7_values[22], value, __ATOMIC_RELAXED);
++        __atomic_fetch_add(&v7_counts[22], 1u, __ATOMIC_RELAXED);
++    }
++    if ((kind == 13u || kind == 16u) && value != 0u)
++        __atomic_fetch_add(&v7_counts[23], 1u, __ATOMIC_RELAXED);
++}
++// END V7 counts
++extern volatile uint32_t planck_hb_secs;
++__attribute__((noinline)) void planck_v7_status(unsigned source, unsigned step) {
++    printf("PlanckV7 sync src=%u t=%u hb=%u hz=%u init=%u mask=%u loop0=%u timer0=%u add=%u/%x made=%u action=%u/%x stop=%u kick=%u arm=%u/%u want=%u/%u seen=%u\n",
++           source, step, planck_hb_secs, v7_last(7), v7_read(6), v7_last(6), v7_read(8), v7_read(9),
++           v7_read(10), v7_last(10), v7_read(4), v7_read(11), v7_last(11), v7_read(19),
++           v7_read(20), v7_read(12), v7_last(12), v7_read(13), v7_last(13), v7_read(23));
++    printf("PlanckV7 flow src=%u t=%u wake=%u/%x cb=%u sub=%u/%u pre=%u sent=%u idle=%u late=%u next=%u/%x err=%u/%x entry=%u swap=%u acc=%u xfer=%u pres=%u frames=%u\n",
++           source, step, v7_read(14), v7_last(14), v7_read(15), v7_read(16), v7_last(16),
++           v7_read(17), v7_read(1), v7_read(2), v7_read(3), v7_read(18), v7_last(18),
++           v7_read(22), v7_last(22), v7_read(21), native_legacy_swap_validation_calls,
++           native_legacy_swap_validation_result, native_legacy_transfer_calls,
++           native_legacy_presented_generation, native_legacy_retired_frames);
++}
++void native_legacy_vsync_observed(unsigned kind, unsigned hz) {
++    planck_v7_note(kind, hz);
+     if (kind == 1 || kind == 2 || kind == 3) {
+         native_legacy_vsync_count = native_legacy_vsync_count + 1;
+     }
+@@ -3246,6 +3283,83 @@
+ #define PROC_RETURNED 0
+ #define PROC_ALLPROCLIST (1U << 0)
+ #define PROC_NOWAITTRANS (1U << 2)
++
++// BEGIN V7 tasks
++// A single dedicated worker calls this. No user memory, register or stack reads.
++struct v7_saved { uint64_t tid; uint64_t event; unsigned switches; };
++struct v7_row { uint64_t tid; unsigned slot, flags, hint, switches, equal; };
++static struct v7_saved v7_previous[2][4];
++static int v7_target(proc_t p) {
++    const char *name = proc_best_name(p);
++    if (!name) return -1;
++    if (!strcmp(name, "SpringBoard")) return 0;
++    if (!strcmp(name, "backboardd")) return 1;
++    return -1;
++}
++static int v7_filter(proc_t p, void *arg) {
++    (void)arg;
++    return v7_target(p) >= 0;
++}
++static int v7_sample(proc_t p, void *arg) {
++    int role = v7_target(p);
++    if (role < 0) return PROC_RETURNED;
++    unsigned at = *(const unsigned *)arg;
++    int pid = proc_pid(p);
++    const char *label = role ? "backboardd" : "SpringBoard";
++    task_t task = proc_task(p);
++    if (!task || !task_lock_try(task)) {
++        printf("PlanckV7 task t=%u name=%s pid=%d busy=1\n", at, label, pid);
++        return PROC_RETURNED;
++    }
++    unsigned total = (unsigned)task->thread_count;
++    unsigned n = 0, running = 0, waiting = 0, busy = 0, saved = 0;
++    struct v7_row rows[4];
++    thread_t thread;
++    queue_iterate(&task->threads, thread, thread_t, task_threads) {
++        if (n >= 48u) break;
++        unsigned slot = n++;
++        bool irq = ml_set_interrupts_enabled(false);
++        if (!simple_lock_try(&thread->sched_lock, &thread_lck_grp)) {
++            ml_set_interrupts_enabled(irq);
++            ++busy;
++            continue;
++        }
++        unsigned flags = (unsigned)thread->state;
++        running += (flags & TH_RUN) != 0;
++        waiting += (flags & TH_WAIT) != 0;
++        if (slot < 4u) {
++            struct v7_row *r = &rows[saved++];
++            struct v7_saved *last = &v7_previous[role][slot];
++            uint64_t event = (flags & TH_WAIT) ? (uint64_t)thread->wait_event : 0;
++            r->tid = thread->thread_id;
++            r->flags = flags;
++            r->slot = slot;
++            r->hint = (flags & TH_WAIT) ? (unsigned)thread->block_hint : 0u;
++            r->switches = thread->c_switch;
++            r->equal = event && last->tid == r->tid && last->event == event && last->switches == r->switches;
++            last->event = event;
++            last->tid = r->tid;
++            last->switches = r->switches;
++        }
++        thread_unlock(thread);
++        ml_set_interrupts_enabled(irq);
++    }
++    task_unlock(task);
++    printf("PlanckV7 task t=%u name=%s pid=%d total=%u sampled=%u run=%u wait=%u busy=%u\n",
++           at, label, pid, total, n, running, waiting, busy);
++    for (unsigned i = 0; i < saved; ++i) {
++        const struct v7_row *r = &rows[i];
++        printf("PlanckV7 th t=%u pid=%d slot=%u tid=%llu flags=%x hint=%u switches=%u same=%u\n",
++               at, pid, r->slot, (unsigned long long)r->tid, r->flags, r->hint, r->switches, r->equal);
++    }
++    return PROC_RETURNED;
++}
++void planck_v7_tasks(unsigned at);
++void planck_v7_tasks(unsigned at) {
++    proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, v7_sample, &at, v7_filter, NULL);
++    printf("PlanckV7 sampled t=%u\n", at);
++}
++// END V7 tasks
+ 
+ static const char *const kTargets[] = {
+     "launchd", "backboardd", "SpringBoard", "PreBoard", "runningboardd",
+--- a/scripts/build-planck-shim.py
++++ b/scripts/build-planck-shim.py
+@@ -1221,6 +1221,25 @@
+ static uint64_t g_stuck_warn_abs = 0;
+ static uint64_t g_stuck_panic_abs = 0;
+ 
++// BEGIN V7 worker
++extern "C" void planck_v7_status(unsigned, unsigned);
++extern "C" void planck_v7_tasks(unsigned);
++static unsigned v7_started;
++static void planck_v7_worker(void *, wait_result_t) {
++    static const unsigned epochs[] = {12, 30, 40, 48, 56, 63, 69, 73, 80, 95, 120, 170, 240, 360};
++    unsigned prior = 0;
++    for (unsigned step : epochs) {
++        IOSleep((step - prior) * 1000u);
++        prior = step;
++        planck_v7_status(1u, step);
++        if (native_legacy_presented_generation || native_legacy_retired_frames) break;
++        if (step >= 30u) planck_v7_tasks(step);
++    }
++    printf("PlanckV7 done t=%u\n", prior);
++    (void)thread_terminate(current_thread());
++}
++// END V7 worker
++
+ static void planck_proc_dump_worker(void *, wait_result_t) {
+     if (&planck_proc_dump) planck_proc_dump();
+ }
+@@ -1459,6 +1478,12 @@
+         } else {
+             __atomic_store_n(&planck_v6_created, 3u, __ATOMIC_RELAXED);
+             printf("PlanckLogWorker no_log_target\n");
++        }
++        if (!__atomic_exchange_n(&v7_started, 1u, __ATOMIC_ACQ_REL)) {
++            thread_t sample = nullptr;
++            kern_return_t kr = kernel_thread_start(planck_v7_worker, nullptr, &sample);
++            if (kr == KERN_SUCCESS) thread_deallocate(sample);
++            printf("PlanckV7 worker rc=%d\n", (int)kr);
+         }
+         setProperty("device-type", "Generic");
+         OSReturn r_sf = OSKext::loadKextWithIdentifier(

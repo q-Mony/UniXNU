@@ -1,0 +1,96 @@
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -369,6 +369,7 @@
+ }
+ // The unchanged original setDisplayRefreshProperties: publishes IOMFBDisplayRefresh from slot 301 (getRefreshAttributes below).
+ extern "C" bool native_legacy_set_refresh_properties(void *display);
++extern "C" void planck_v7_note(unsigned kind, unsigned value);
+ extern "C" void native_legacy_vsync_observed(unsigned event,unsigned hz);
+ extern "C" uint64_t mach_continuous_time(void);
+ extern "C" void flush_dcache64(addr64_t addr,unsigned count,int phys);
+@@ -1294,16 +1295,25 @@
+     // Selector 72's registration of a vsync client ends in kickSwapQueue (slot 290), which arms the tick; the tick stops by itself once
+     // the last client is removed.
+     void armVsync() {
+-        if(!vsyncTimer || vsyncArmed || !vsyncWanted())return;
++        planck_v7_note(12, (vsyncTimer ? 1u : 0u) | (vsyncArmed ? 2u : 0u));
++        if(!vsyncTimer || vsyncArmed)return;
++        const bool v7Wanted = vsyncWanted();
++        planck_v7_note(13, v7Wanted ? 1u : 0u);
++        if(!v7Wanted)return;
+         vsyncArmed=true;vsyncNext=mach_absolute_time()+vsyncInterval;
+-        vsyncTimer->wakeAtTime(vsyncNext);native_legacy_vsync_observed(0,vsyncHz);
++        planck_v7_note(14, static_cast<unsigned>(vsyncTimer->wakeAtTime(vsyncNext)));
++        native_legacy_vsync_observed(0,vsyncHz);
+     }
+     static void vsyncFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->vsyncTick();}
+     void vsyncTick() {
++        planck_v7_note(15, vsyncTimer ? 1u : 0u);
+         vsyncArmed=false;
+         if(!vsyncTimer)return;
+-        if(!vsyncWanted()){native_legacy_vsync_observed(2,vsyncHz);return;}
++        const bool v7Wanted = vsyncWanted();
++        planck_v7_note(16, v7Wanted ? 1u : 0u);
++        if(!v7Wanted){native_legacy_vsync_observed(2,vsyncHz);return;}
+         const uint64_t now=mach_absolute_time();
++        planck_v7_note(17, vsyncHz);
+         native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);
+         native_legacy_vsync_observed(1,vsyncHz);
+         vsyncNext+=vsyncInterval;
+@@ -1326,17 +1336,21 @@
+                 vsyncNext+=step;
+             }
+         }
+-        vsyncArmed=true;vsyncTimer->wakeAtTime(vsyncNext);
++        vsyncArmed=true;planck_v7_note(18, static_cast<unsigned>(vsyncTimer->wakeAtTime(vsyncNext)));
+         if(timedKickDeferred){timedKickDeferred=false;kickSwapQueue();}
+     }
+     void startVsync() {
+         unsigned hz=native_legacy_refresh_hz();
++        planck_v7_note(7, hz);
++        planck_v7_note(6, (primary ? 1u : 0u) | (bootMapping ? 2u : 0u) | (vsyncTimer ? 4u : 0u));
+         if(!hz || hz>240 || !primary || !bootMapping || vsyncTimer)return;
+         IOWorkLoop *loop=getWorkLoop();
+-        if(!loop)return;
++        if(!loop){planck_v7_note(8, 0);return;}
+         IOTimerEventSource *timer=IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::vsyncFired);
+-        if(!timer)return;
+-        if(loop->addEventSource(timer)!=kIOReturnSuccess){timer->release();return;}
++        if(!timer){planck_v7_note(9, 0);return;}
++        const IOReturn v7Add = loop->addEventSource(timer);
++        planck_v7_note(10, static_cast<unsigned>(v7Add));
++        if(v7Add!=kIOReturnSuccess){timer->release();return;}
+         nanoseconds_to_absolutetime(1000000000ull/hz,&vsyncInterval);
+         nanoseconds_to_absolutetime(500000ull,&vsyncPllMaxSlew);
+         nanoseconds_to_absolutetime(300000ull,&latchLeadAbs);
+@@ -1344,11 +1358,13 @@
+         if(vsyncInterval && vsyncPllMaxSlew>vsyncInterval/4)vsyncPllMaxSlew=vsyncInterval/4;
+         vsyncHz=hz;vsyncTimer=timer;native_legacy_vsync_observed(4,hz);
+         // A client may already have registered: arm under the gate, like the registration does.
+-        loop->runAction([](OSObject *owner,void *,void *,void *,void *)->IOReturn {
++        const IOReturn v7Action = loop->runAction([](OSObject *owner,void *,void *,void *,void *)->IOReturn {
+             static_cast<NativeLegacyDisplay *>(owner)->armVsync();return kIOReturnSuccess;
+         },this);
++        planck_v7_note(11, static_cast<unsigned>(v7Action));
+     }
+     void stopVsync() {
++        if (vsyncTimer) planck_v7_note(19, vsyncHz);
+         if(latchTimer)latchTimer->cancelTimeout();
+         vsyncPllAnchor=0;latchCoarseWake=false;periodEst.reset();measuredPeriod=0;lastConfirmedLatchAbs=0;
+         if(!vsyncTimer)return;
+@@ -1515,6 +1531,7 @@
+     // previous frame until the user touched it again). A retirement inside a kick only asks the running kick to loop.
+     bool kicking=false,rekick=false;
+     void kickSwapQueue() override {
++        planck_v7_note(20, 0);
+         armVsync();
+         if(kicking){rekick=true;return;}
+         kicking=true;
+@@ -1967,6 +1984,7 @@
+     }
+ #endif
+     bool validateSwap(const OriginalLegacySwapRequest *request) override {
++        planck_v7_note(21, 0);
+         // Qualified original request fields are packed; use memcpy for each
+         // access. Accept only one full-frame, untransformed, nonplanar BGRA
+         // surface with real original backing memory. No generic capability

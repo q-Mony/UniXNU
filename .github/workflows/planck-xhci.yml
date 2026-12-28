@@ -3,7 +3,7 @@ name: Planck USB storage probe (21H461)
 on:
   push:
     branches: [ci/planck-xnu-arm64]
-    paths: [.github/workflows/planck-xhci.yml, .github/planck/rtl9210.patch, .github/planck/log-diagnostic.patch, .github/planck/witness.patch, .github/planck/planck_timer.py]
+    paths: [.github/workflows/planck-xhci.yml, .github/planck/rtl9210.patch, .github/planck/log-diagnostic.patch, .github/planck/witness.patch, .github/planck/planck_timer.py, .github/planck/sync-gop.patch, .github/planck/sync-board.patch]
 
 permissions:
   contents: read
@@ -46,6 +46,13 @@ jobs:
           repository: UniXNU/ArmCpu
           ref: 7620b6517dd101e13467d1bf7eb27602ea6b2d2a
           path: armcpu
+          persist-credentials: false
+      - name: Check out GopFramebuffer at the board ABI revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/GopFramebuffer
+          ref: 2bb3503f0d6206a14011abe5104448e82700f19d
+          path: gop
           persist-credentials: false
       - name: Check out the USB driver patch for this revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -133,6 +140,23 @@ jobs:
           path.write_bytes(cfg)
           PY
           shasum -a 256 device/configs/planck_defconfig device/scripts/build-planck-shim.py >> "$RUNNER_TEMP/report/inputs.txt"
+      - name: Instrument Planck display timing and early UI thread states
+        run: |
+          set -euo pipefail
+          test "$(git -C gop rev-parse HEAD)" = 2bb3503f0d6206a14011abe5104448e82700f19d
+          test "$(git -C overlay rev-parse HEAD)" = "$GITHUB_SHA"
+          patchdir="$GITHUB_WORKSPACE/overlay/.github/planck"
+          test "$(shasum -a 256 "$patchdir/sync-gop.patch" | cut -d' ' -f1)" = 3c28688e62a3d64d85fc5a6101e8b03fb973ff4cd7e35447bd7cb09682b2abc2
+          test "$(shasum -a 256 "$patchdir/sync-board.patch" | cut -d' ' -f1)" = 341270e8d2197c66fed54d546e39207ab5239451eae77a11fb99e8ae722c4e91
+          git -C gop apply --check --whitespace=error "$patchdir/sync-gop.patch"
+          git -C device apply --check --whitespace=error "$patchdir/sync-board.patch"
+          git -C gop apply --whitespace=error "$patchdir/sync-gop.patch"
+          git -C device apply --whitespace=error "$patchdir/sync-board.patch"
+          test "$(shasum -a 256 gop/NativeLegacyDisplay.cpp | cut -d' ' -f1)" = c3ef2873d2c6abacc5dde35c092fdce8bb5bebc0aee2a768368b29fe62070493
+          test "$(shasum -a 256 device/scripts/build-planck-display.py | cut -d' ' -f1)" = ef715037c824529700560b26ea7b8e6fe42480372fd1d1058de595deafc35855
+          test "$(shasum -a 256 device/scripts/build-planck-shim.py | cut -d' ' -f1)" = 9bfcb7d7599dd465d420927e7b6cca91586c8a5710e963dd3b879b81a12698bb
+          python3 -I -B -m py_compile device/scripts/build-planck-display.py device/scripts/build-planck-shim.py
+          shasum -a 256 gop/NativeLegacyDisplay.cpp device/scripts/build-planck-display.py device/scripts/build-planck-shim.py >> "$RUNNER_TEMP/report/inputs.txt"
       - name: Prepare the merged board source series
         run: |
           set -euo pipefail
@@ -152,7 +176,7 @@ jobs:
         run: |
           set -euo pipefail
           ./unixnu defconfig planck_defconfig -D "$GITHUB_WORKSPACE/device"
-          ./unixnu fetch -D "$GITHUB_WORKSPACE/device" --local-module "driver:ArmCpu=$GITHUB_WORKSPACE/armcpu"
+          ./unixnu fetch -D "$GITHUB_WORKSPACE/device" --local-module "driver:ArmCpu=$GITHUB_WORKSPACE/armcpu" --local-module "driver:GopFramebuffer=$GITHUB_WORKSPACE/gop"
           ./unixnu ipsw fetch KernelCache -D "$GITHUB_WORKSPACE/device"
       - name: Compile and prelink the ARM64 kernel
         working-directory: src
@@ -160,7 +184,9 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          ./unixnu build kernel -D "$GITHUB_WORKSPACE/device" --local-module "driver:ArmCpu=$GITHUB_WORKSPACE/armcpu"
+          ./unixnu build kernel -D "$GITHUB_WORKSPACE/device" --local-module "driver:ArmCpu=$GITHUB_WORKSPACE/armcpu" --local-module "driver:GopFramebuffer=$GITHUB_WORKSPACE/gop"
+          test out/planck/tree/drivers/GopFramebuffer/NativeLegacyDisplay.cpp -ef "$GITHUB_WORKSPACE/gop/NativeLegacyDisplay.cpp"
+          test "$(shasum -a 256 out/planck/tree/drivers/GopFramebuffer/NativeLegacyDisplay.cpp | cut -d' ' -f1)" = c3ef2873d2c6abacc5dde35c092fdce8bb5bebc0aee2a768368b29fe62070493
           test out/planck/tree/drivers/ArmCpu/ArmCpu.cpp -ef "$GITHUB_WORKSPACE/armcpu/ArmCpu.cpp"
           test "$(shasum -a 256 out/planck/tree/drivers/ArmCpu/ArmCpu.cpp | cut -d' ' -f1)" = 9c3a931a540887c4d800843d2f03a4df2edc1478e0103c68512824852e88d964
       - name: Check Mach-O architecture, type and digest
@@ -182,6 +208,8 @@ jobs:
           assert b'PlanckLogStatus t=' in data and b'PlanckLogWorker create_rc=' in data
           assert b'PlanckV6 create=ok' in data and b'PlanckV6 tick=' in data
           assert b'armcpu-timer-intid' in data
+          assert all(tag in data for tag in (b'PlanckV7 sync src=', b'PlanckV7 flow src=', b'PlanckV7 task t=',
+                    b'PlanckV7 th t=', b'PlanckV7 worker rc=', b'PlanckV7 sampled t='))
           assert b'441D2A55-8E97-4506-932B-426A2DC6D2A7' in data
           assert b'39D4B77E-F0FE-4EED-892B-689A8044C777' not in data
           print('Verified ARM64 MH_EXECUTE, USB probe and paired Data UUID')
