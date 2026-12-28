@@ -1,0 +1,120 @@
+--- a/scripts/build-planck-display.py
++++ b/scripts/build-planck-display.py
+@@ -1604,6 +1604,16 @@
+ static inline void v8Store(unsigned *p, unsigned x) { __atomic_store_n(p, x, __ATOMIC_RELEASE); }
+ static inline void v8Inc(unsigned *p) { __atomic_fetch_add(p, 1u, __ATOMIC_RELAXED); }
+ // END V8 policy
++// BEGIN V9 input
++extern "C" void planck_v9_input(unsigned);
++extern "C" __attribute__((noinline)) void planck_v9_input(unsigned at) {
++    printf("PlanckV9 hid t=%u p=%u a=%u loop=%u try=%u skip=%u stage=%u pkt=%u rep=%u/%u key=%u/%u\n",
++           at, v8Load(&v8Stats.primary), v8Load(&v8Stats.rescue), v8Load(&v8Stats.iterations),
++           v8Load(&v8Stats.tries), v8Load(&v8Stats.skipped), v8Load(&v8Stats.stage),
++           v8Load(&v8Stats.packets), v8Load(&v8Stats.reports), v8Load(&v8Stats.reportErrors),
++           v8Load(&v8Stats.buttons), v8Load(&v8Stats.buttonErrors));
++}
++// END V9 input
+ // A separate wake event lets a running heartbeat wake a stranded timeout.
+ // The storage thread never takes the input gate or performs an HID operation.
+ static unsigned v8WakeEvent;
+--- a/scripts/build-planck-shim.py
++++ b/scripts/build-planck-shim.py
+@@ -1222,6 +1222,37 @@
+ static uint64_t g_stuck_panic_abs = 0;
+ 
+ extern "C" void planck_v8_heartbeat(unsigned);
++// BEGIN V9 independent
++// Pre-frame observations on the existing sampler. Never take the disk or HID gate.
++extern "C" volatile uint32_t armcpu_core_timer[8];
++extern "C" volatile uint32_t armcpu_core_sgi[8];
++extern "C" volatile uint32_t planck_xhci_io_stage;
++extern "C" void planck_v9_input(unsigned);
++static unsigned planck_v9_phase;
++static inline void planck_v9_mark(unsigned phase) {
++    __atomic_store_n(&planck_v9_phase, phase, __ATOMIC_RELEASE);
++}
++static __attribute__((noinline)) void planck_v9_observe(unsigned step) {
++    if (step < 40u) return;
++    const unsigned phase = __atomic_load_n(&planck_v9_phase, __ATOMIC_ACQUIRE);
++    const unsigned hb = planck_hb_secs, inGate = planck_hb_in_gate, owner = planck_gate_phase;
++    const unsigned io = planck_xhci_io_count, active = planck_xhci_io_inflight, stage = planck_xhci_io_stage;
++    const unsigned poll = __atomic_load_n(&planck_v6_last_poll, __ATOMIC_RELAXED);
++    const unsigned skips = __atomic_load_n(&g_bootlog_lock_skips, __ATOMIC_RELAXED);
++    const unsigned flushed = g_bootlog_flushed;
++    unsigned t[8], s[8];
++    for (unsigned i = 0; i < 8u; ++i) {
++        t[i] = armcpu_core_timer[i];
++        s[i] = armcpu_core_sgi[i];
++    }
++    printf("PlanckV9 hb t=%u hb=%u phase=%u gate=%u owner=%u io=%u inf=%u st=%u poll=%u skip=%u bytes=%u\n",
++           step, hb, phase, inGate, owner, io, active, stage, poll, skips, flushed);
++    printf("PlanckV9 cpu t=%u tmr=%u,%u,%u,%u,%u,%u,%u,%u sgi=%u,%u,%u,%u,%u,%u,%u,%u\n",
++           step, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7],
++           s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]);
++    planck_v9_input(step);
++}
++// END V9 independent
+ // BEGIN V7 worker
+ extern "C" void planck_v7_status(unsigned, unsigned);
+ extern "C" void planck_v7_tasks(unsigned);
+@@ -1235,6 +1266,7 @@
+         planck_v7_status(1u, step);
+         if (native_legacy_presented_generation || native_legacy_retired_frames) break;
+         if (step >= 30u) planck_v7_tasks(step);
++        planck_v9_observe(step);
+     }
+     printf("PlanckV7 done t=%u\n", prior);
+     (void)thread_terminate(current_thread());
+@@ -1252,11 +1284,14 @@
+     clock_interval_to_absolutetime_interval(22, kSecondScale, &g_stuck_panic_abs);
+     planck_hb_last_abs = mach_absolute_time();
+     for (;;) {
++        planck_v9_mark(1u);
+         IOSleep(1000);
+         ++secs;
+         bool on_sec = true;
+         planck_hb_secs = secs;
++        planck_v9_mark(2u);
+         planck_v8_heartbeat(secs);
++        planck_v9_mark(3u);
+         if (secs == 1u || secs == 3u || secs == 6u || secs == 12u || secs == 20u ||
+             secs == 30u || secs == 45u || secs == 60u || (secs % 60u) == 0u) {
+             printf("PlanckV6 tick=%u check=%u poll=%u io=%u cli=%u pid=%d cs=0x%x vs=%u "
+@@ -1274,6 +1309,7 @@
+         }
+         planck_hb_last_abs = mach_absolute_time();
+         uint32_t alive_col = (secs & 1u) ? 0xff00ff00u : 0xff00ffffu;
++        planck_v9_mark(4u);
+         planck_draw_dot(alive_col);
+         if (on_sec) {
+             uint64_t now = mach_absolute_time();
+@@ -1322,11 +1358,13 @@
+                 planck_diag_heartbeat(secs);
+             }
+         }
++        planck_v9_mark(5u);
+         if ((secs % 3u) == 0u && g_bootlog_gate && g_bootlog_start_lba &&
+             __atomic_load_n(&g_bootlog_len, __ATOMIC_ACQUIRE) > g_bootlog_flushed &&
+             __atomic_load_n(&planck_v6_checkpoint, __ATOMIC_ACQUIRE) != 0u && bootlog_retry_due()) {
+             bootlog_pending_status(secs);
+             planck_hb_in_gate = 1;
++            planck_v9_mark(6u);
+             if (IOLockTryLock(g_bootlog_gate)) {
+                 planck_draw_dot(0xffffff00u);
+                 planck_gate_phase = 3;
+@@ -1334,6 +1372,7 @@
+                 __atomic_store_n(&planck_v6_last_poll, 5u, __ATOMIC_RELAXED);
+                 const uint32_t previous = g_bootlog_flushed;
+                 const uint32_t errors = __atomic_load_n(&g_bootlog_write_failures, __ATOMIC_RELAXED);
++                planck_v9_mark(7u);
+                 bootlog_flush_locked(false);
+                 const uint32_t outcome = g_bootlog_flushed > previous ? 1u :
+                     (__atomic_load_n(&g_bootlog_write_failures, __ATOMIC_RELAXED) != errors ? 2u : 4u);
+@@ -1349,6 +1388,7 @@
+                 // USB gate busy: show orange dot instead of blocking flusher/watchdog!
+                 planck_draw_dot(0xffff8000u);
+             }
++            planck_v9_mark(8u);
+             planck_hb_in_gate = 0;
+         }
+     }
