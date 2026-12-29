@@ -1,6 +1,7 @@
 name: Planck USB storage probe (21H461)
 
 on:
+  workflow_dispatch:
   push:
     branches: [ci/planck-xnu-arm64]
     paths: [.github/workflows/planck-xhci.yml, .github/planck/rtl9210.patch, .github/planck/log-diagnostic.patch, .github/planck/witness.patch, .github/planck/planck_timer.py, .github/planck/sync-gop.patch, .github/planck/sync-board.patch, .github/planck/input.patch, .github/planck/observe.patch, .github/planck/read-copy.patch]
@@ -14,7 +15,7 @@ concurrency:
 
 jobs:
   kernel:
-    if: github.repository == 'q-Mony/UniXNU'
+    if: github.repository == 'q-Mony/UniXNU' && github.ref == 'refs/heads/ci/planck-xnu-arm64'
     runs-on: macos-26-intel
     timeout-minutes: 90
     env:
