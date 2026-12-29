@@ -166,10 +166,10 @@ jobs:
           git -C device apply --whitespace=error "$patchdir/observe.patch"
           test "$(shasum -a 256 device/scripts/build-planck-display.py | cut -d' ' -f1)" = 985dc170c66430fdb21379b9d2b490c70b601265dc5562ad38a4ffea91a2b4c8
           test "$(shasum -a 256 device/scripts/build-planck-shim.py | cut -d' ' -f1)" = fa21e41f394cd97a9e97f538d5a1304f94a3cb3274d9f8951ddada76882da77e
-          test "$(shasum -a 256 "$patchdir/read-copy.patch" | cut -d' ' -f1)" = bfe81ce6db9f980cf01727fe5313755580eed66d437f79f850e7042c13377aff
+          test "$(shasum -a 256 "$patchdir/read-copy.patch" | cut -d' ' -f1)" = a9e473e1f762c4e35ab02de60789334deb6ae4e53c4b329b30d0ce1d78dfe8bd
           git -C device apply --check --whitespace=error "$patchdir/read-copy.patch"
           git -C device apply --whitespace=error "$patchdir/read-copy.patch"
-          test "$(shasum -a 256 device/scripts/build-planck-shim.py | cut -d' ' -f1)" = 7b45686ae98afe87cfe73c6ca429d8bc3d0a8dcdeea3f0d14a6ca87e7929f0f1
+          test "$(shasum -a 256 device/scripts/build-planck-shim.py | cut -d' ' -f1)" = ed49e18876c440df6220fcc339d649aae93b80145f807ae33f464f0657924120
           python3 -I -B -m py_compile device/scripts/build-planck-display.py device/scripts/build-planck-shim.py
           shasum -a 256 gop/NativeLegacyDisplay.cpp device/scripts/build-planck-display.py device/scripts/build-planck-shim.py >> "$RUNNER_TEMP/report/inputs.txt"
       - name: Prepare the merged board source series

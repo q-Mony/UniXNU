@@ -245,7 +245,17 @@
              }
              if ((secs == 120 || secs == 210 || secs == 300) && &planck_proc_dump) {
                  thread_t pt = nullptr;
-@@ -1634,7 +1759,7 @@
+@@ -1629,26 +1754,30 @@
+ 
+     IOReturn doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,
+                               IOStorageAttributes *, IOStorageCompletion *completion) override {
++        // Reject ambiguous buffers before publishing an I/O or issuing a SCSI command.
++        if (!buffer) return kIOReturnBadArgument;
++        const auto direction = buffer->getDirection();
++        if (direction != kIODirectionIn && direction != kIODirectionOut) return kIOReturnBadArgument;
++        const bool is_read = (direction == kIODirectionIn);
+         static uint32_t io_enter_count = 0;
+         static uint32_t io_log_count = 0;
          uint32_t eidx = __atomic_add_fetch(&io_enter_count, 1u, __ATOMIC_RELAXED);
          planck_xhci_io_entered = eidx;
          __atomic_add_fetch(&planck_xhci_io_inflight, 1u, __ATOMIC_RELAXED);
@@ -253,8 +263,26 @@
 +        __atomic_store_n(&planck_xhci_io_stage, 1u, __ATOMIC_RELAXED);
          if (eidx <= 6) {
              printf("PlanckXhciBlock: ENTER IO#%u dir=%u lba=%llu cnt=%llu len=%llu\n",
-                    eidx, buffer ? (unsigned)buffer->getDirection() : 99u,
-@@ -1661,45 +1786,50 @@
+-                   eidx, buffer ? (unsigned)buffer->getDirection() : 99u,
++                   eidx, (unsigned)direction,
+                    (unsigned long long)block, (unsigned long long)count,
+-                   buffer ? (unsigned long long)buffer->getLength() : 0ull);
+-        }
+-        if (!buffer || !completion || !completion->action || !count ||
++                   (unsigned long long)buffer->getLength());
++        }
++        if (!completion || !completion->action || !count ||
+             block >= xhci->total_blocks || count > xhci->total_blocks - block) {
+             printf("PlanckXhciBlock: BADARG IO#%u buf=%p comp=%p act=%p\n",
+                    eidx, buffer, completion, completion ? (void *)completion->action : nullptr);
+             __atomic_sub_fetch(&planck_xhci_io_inflight, 1u, __ATOMIC_RELAXED);
+             return kIOReturnBadArgument;
+         }
+-        bool is_read = (buffer->getDirection() == kIODirectionIn);
+         uint32_t bsz = xhci->block_size;
+         uint64_t total_bytes = count * bsz;
+         if (buffer->getLength() < total_bytes) {
+@@ -1661,45 +1790,50 @@
          uint64_t done_blks = 0;
          IOReturn result = kIOReturnSuccess;
          size_t bounce_cap = (total_bytes < kDataBufBytes) ? static_cast<size_t>(total_bytes) : static_cast<size_t>(kDataBufBytes);
@@ -329,7 +357,7 @@
                  planck_draw_dot2(0xffc000ffu);
                  if (!is_read) memcpy(dbuf, bounce, bytes);
                  result = transferBlocks(block + done_blks, chunk, is_read);
-@@ -1708,29 +1838,21 @@
+@@ -1708,29 +1842,21 @@
                  planck_draw_dot2(0xff000080u);
                  IOLockUnlock(gate);
                  if (result != kIOReturnSuccess) break;
@@ -367,7 +395,7 @@
                  }
                  planck_gate_phase = 0;
                  planck_draw_dot2(0xff000080u);
-@@ -1738,10 +1860,18 @@
+@@ -1738,10 +1864,18 @@
                  if (result != kIOReturnSuccess) break;
              }
              done_blks += chunk;
@@ -390,7 +418,7 @@
          free_bounce_buf(bounce, bounce_cap, bounce_pool_idx);
  
          uint32_t idx = __atomic_add_fetch(&io_log_count, 1u, __ATOMIC_RELAXED);
-@@ -1753,11 +1883,10 @@
+@@ -1753,11 +1887,10 @@
                     (unsigned)result);
          }
  
