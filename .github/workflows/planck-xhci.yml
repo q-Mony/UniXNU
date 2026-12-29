@@ -222,7 +222,7 @@ jobs:
           assert b'PlanckLogStatus t=' in data and b'PlanckLogWorker create_rc=' in data
           assert b'PlanckV6 create=ok' in data and b'PlanckV6 tick=' in data
           assert b'armcpu-timer-intid' in data
-          assert b'PlanckV10 read t=' in data and b'PlanckIOStuck: inf=' in data
+          assert all(tag in data for tag in (b'PlanckV10 read t=', b'PlanckV10 stall slot=', b'PlanckIOStuck: inf='))
           assert all(tag in data for tag in (b'PlanckV9 hb t=', b'PlanckV9 cpu t=', b'PlanckV9 hid t='))
           assert b'PlanckV8 input t=' in data and b'PlanckV8 input helper rc=' in data
           assert all(tag in data for tag in (b'PlanckV7 sync src=', b'PlanckV7 flow src=', b'PlanckV7 task t=',
