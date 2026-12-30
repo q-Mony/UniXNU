@@ -212,7 +212,7 @@ jobs:
           test out/planck/tree/drivers/GopFramebuffer/NativeLegacyDisplay.cpp -ef "$GITHUB_WORKSPACE/gop/NativeLegacyDisplay.cpp"
           test "$(shasum -a 256 out/planck/tree/drivers/GopFramebuffer/NativeLegacyDisplay.cpp | cut -d' ' -f1)" = c3ef2873d2c6abacc5dde35c092fdce8bb5bebc0aee2a768368b29fe62070493
           test out/planck/tree/drivers/ArmCpu/ArmCpu.cpp -ef "$GITHUB_WORKSPACE/armcpu/ArmCpu.cpp"
-          test "$(shasum -a 256 out/planck/tree/drivers/ArmCpu/ArmCpu.cpp | cut -d' ' -f1)" = 9c3a931a540887c4d800843d2f03a4df2edc1478e0103c68512824852e88d964
+          test "$(shasum -a 256 out/planck/tree/drivers/ArmCpu/ArmCpu.cpp | cut -d' ' -f1)" = c16b0efd9877c7c467ae9ddcc24eb35963c9d6505b1477c8f30026a6fcf63481
       - name: Check Mach-O architecture, type and digest
         working-directory: src
         run: |
