@@ -1,0 +1,522 @@
+--- a/scripts/build-planck-display.py
++++ b/scripts/build-planck-display.py
+@@ -1376,6 +1376,11 @@
+         plen--;
+     }
+ 
++    // Do not turn an incomplete contact count into an empty (release) frame.
++    if (g_layout.cc_size && g_layout.cc_bit + g_layout.cc_size > plen * 8u) {
++        g_expect_contacts = g_accum_slots = g_accum_down = 0;
++        return false;
++    }
+     uint32_t cc = g_layout.cc_size ? extract_bits(payload, plen, g_layout.cc_bit, g_layout.cc_size) : 0u;
+     if (g_layout.cc_size) {
+         if (cc > 0) {
+@@ -1393,13 +1398,19 @@
+         g_accum_down = 0;
+     }
+ 
+-    uint8_t scan_limit = g_layout.num_slots;
+-    if (g_expect_contacts > g_layout.num_slots) {
+-        uint8_t rem = static_cast<uint8_t>(g_expect_contacts - g_accum_slots);
+-        if (rem < scan_limit) scan_limit = rem;
+-    }
++    // Parallel and continuation reports may contain stale unused slots.
++    if (g_accum_slots >= g_expect_contacts) return false;
++    const uint8_t remaining = static_cast<uint8_t>(g_expect_contacts - g_accum_slots);
++    const uint8_t scan_limit = remaining < g_layout.num_slots ? remaining : g_layout.num_slots;
+     for (uint8_t si = 0; si < scan_limit; ++si) {
+         const FingerField &f = g_layout.slots[si];
++        const uint32_t available = plen * 8u;
++        if (f.x_bit + f.x_size > available || f.y_bit + f.y_size > available ||
++            (f.tip_size && f.tip_bit + f.tip_size > available) ||
++            (f.id_size && f.id_bit + f.id_size > available)) {
++            g_expect_contacts = g_accum_slots = g_accum_down = 0;
++            return false;
++        }
+         uint32_t tip = f.tip_size ? extract_bits(payload, plen, f.tip_bit, f.tip_size) : 1u;
+         uint32_t cid = f.id_size ? extract_bits(payload, plen, f.id_bit, f.id_size) : static_cast<uint32_t>(g_accum_slots + 1);
+         int32_t rx = static_cast<int32_t>(extract_bits(payload, plen, f.x_bit, f.x_size));
+@@ -1546,11 +1557,13 @@
+     return g_pon_ok || g_volup_ok;
+ }
+ 
+-static uint8_t poll_mask(void) {
++static uint8_t poll_mask(uint8_t *valid) {
+     uint8_t mask = 0;
++    *valid = 0;
+     if (g_pon_ok) {
+         uint8_t rt = 0;
+         if (read_byte(g_pon_apid, 0x10u, &rt)) {
++            *valid |= 0x0au;
+             if (rt & 0x01u) mask |= 0x02u; // bit1 = Power (0x30)
+             if (rt & 0x02u) mask |= 0x08u; // bit3 = Vol-  (0xEA)
+         }
+@@ -1558,6 +1571,7 @@
+     if (g_volup_ok) {
+         uint8_t rt = 0;
+         if (read_byte(g_volup_apid, 0x10u, &rt)) {
++            *valid |= 0x04u;
+             if (rt & 0x01u) {
+                 g_volup_seen_high = true;
+             } else if (g_volup_seen_high) {
+@@ -1598,6 +1612,7 @@
+ struct V8InputStats {
+     unsigned primary, rescue, iterations, active, tries, skipped, armErrors, lastArm;
+     unsigned stage, packets, reports, reportErrors, buttons, buttonErrors;
++    unsigned expired, hits, gateStatus, touchPolls, rxAttempts, rxErrors, keyPolls, ponErrors;
+ };
+ static V8InputStats v8Stats;
+ static inline unsigned v8Load(unsigned *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+@@ -1614,9 +1629,37 @@
+            v8Load(&v8Stats.buttons), v8Load(&v8Stats.buttonErrors));
+ }
+ // END V9 input
++// BEGIN V11 snapshots
++// Only atomic counters are read here. Never enter the input work loop from a display callback.
++extern "C" __attribute__((noinline)) void planck_v11_snapshot(unsigned source, unsigned seq) {
++    printf("PlanckV11 input src=%u n=%u p=%u a=%u loops=%u tries=%u skip=%u active=%u stage=%u pkt=%u rep=%u/%u key=%u/%u\n",
++           source, seq, v8Load(&v8Stats.primary), v8Load(&v8Stats.rescue),
++           v8Load(&v8Stats.iterations), v8Load(&v8Stats.tries), v8Load(&v8Stats.skipped),
++           v8Load(&v8Stats.active), v8Load(&v8Stats.stage), v8Load(&v8Stats.packets),
++           v8Load(&v8Stats.reports), v8Load(&v8Stats.reportErrors),
++           v8Load(&v8Stats.buttons), v8Load(&v8Stats.buttonErrors));
++    printf("PlanckV11 poll src=%u n=%u due=%u hit=%u gate=%x touch=%u rx=%u/%u keys=%u ponErr=%u\n",
++           source, seq, v8Load(&v8Stats.expired), v8Load(&v8Stats.hits), v8Load(&v8Stats.gateStatus),
++           v8Load(&v8Stats.touchPolls), v8Load(&v8Stats.rxAttempts), v8Load(&v8Stats.rxErrors),
++           v8Load(&v8Stats.keyPolls), v8Load(&v8Stats.ponErrors));
++}
++// END V11 snapshots
++
+ // A separate wake event lets a running heartbeat wake a stranded timeout.
+ // The storage thread never takes the input gate or performs an HID operation.
+ static unsigned v8WakeEvent;
++// BEGIN V11 pulse
++// Zero outside an enrolled wait. The board has one built-in HID helper.
++static uint64_t v11Due;
++extern "C" __attribute__((noinline)) void planck_v11_pulse(void) {
++    uint64_t due = __atomic_load_n(&v11Due, __ATOMIC_ACQUIRE);
++    if (!due || mach_absolute_time() < due) return;
++    if (!__atomic_compare_exchange_n(&v11Due, &due, 0ULL, false,
++                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
++    v8Inc(&v8Stats.expired);
++    if (thread_wakeup((event_t)&v8WakeEvent) == KERN_SUCCESS) v8Inc(&v8Stats.hits);
++}
++// END V11 pulse
+ extern "C" __attribute__((noinline)) void planck_v8_heartbeat(unsigned now) {
+     static unsigned lastIterations, lastPrimary, prevRescue, lastReports;
+     unsigned loops = v8Load(&v8Stats.iterations), primary = v8Load(&v8Stats.primary);
+@@ -1641,33 +1684,21 @@
+     IOTimerEventSource *timer = nullptr;
+     IOTimerEventSource *touchTimer = nullptr;
+     IORegistryEntry *cachedDriver = nullptr;
++    unsigned stopping = 0;
+     bool touchInited = false;
+     bool touchReady = false;
+     bool btnInited = false;
+     bool btnReady = false;
+-    uint8_t homeBit = 0;
+     uint8_t hwBtnMask = 0;
+     uint8_t btnRawPrev = 0;
+-    uint8_t btnStable = 0;
++    uint8_t btnValidPrev = 0;
++    uint32_t ponReadFailures = 0;
++    uint32_t volumeReadFailures = 0;
+     uint32_t btnPollDiv = 0;
+     uint32_t btnEvCount = 0;
+     int prevIds[PLANCK_TOUCH_FINGERS] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
+     uint16_t prevX[PLANCK_TOUCH_FINGERS] = {};
+     uint16_t prevY[PLANCK_TOUCH_FINGERS] = {};
+-    bool unlockEnabled = true;
+-    bool unlockDone = false;
+-    uint32_t readySinceTicks = 0;
+-    uint32_t stableTicks = 0;
+-    uint32_t lastObservedRetire = 0;
+-    uint32_t cycleNum = 0;
+-    uint32_t cycleStartRetire = 0;
+-    // State machine: 0=wait lockscreen, 1=home down, 2=home up, 3=swipe samples 0..20, 4=tip up, 5=check result
+-    uint32_t phase = 0;
+-    uint32_t swipeStep = 0;
+-    IOReturn lastHomeDown = kIOReturnSuccess;
+-    IOReturn lastHomeUp = kIOReturnSuccess;
+-    IOReturn lastSwipeRc = kIOReturnSuccess;
+-
+     static IORegistryEntry *findEventDriver(IORegistryEntry *parent, unsigned depth) {
+         if (!depth || !parent) return nullptr;
+         OSIterator *it = parent->getChildIterator(gIOServicePlane);
+@@ -1758,23 +1789,6 @@
+         IOReturn rc = handleReport(buf, 0, 0);
+         buf->release();
+         return rc;
+-    }
+-
+-    IOReturn sendSingleTouch(bool tipDown, uint16_t x, uint16_t y) {
+-        uint8_t report[1 + PLANCK_TOUCH_FINGERS * 6 + 1];
+-        memset(report, 0, sizeof(report));
+-        report[0] = 3;
+-        report[1] = tipDown ? 3u : 2u; // bit0=TipSwitch, bit1=TouchValid
+-        report[2] = 1u;                // Contact Identifier = 1
+-        report[3] = static_cast<uint8_t>(x & 0xffu);
+-        report[4] = static_cast<uint8_t>((x >> 8) & 0xffu);
+-        report[5] = static_cast<uint8_t>(y & 0xffu);
+-        report[6] = static_cast<uint8_t>((y >> 8) & 0xffu);
+-        for (unsigned s = 1; s < PLANCK_TOUCH_FINGERS; ++s) {
+-            report[1 + s * 6 + 1] = static_cast<uint8_t>(200u + s);
+-        }
+-        report[1 + PLANCK_TOUCH_FINGERS * 6] = 1u; // Contact Count = 1
+-        return sendBytes(report, sizeof(report));
+     }
+ 
+     IOReturn sendMultiTouch(uint8_t count, const int *ids, const uint16_t *xs, const uint16_t *ys) {
+@@ -1860,19 +1874,28 @@
+         }
+         if (self->btnReady && ((self->btnPollDiv++ % 3u) == 0u)) {
+             v8Store(&v8Stats.stage, 3u);
+-            uint8_t raw = planck_spmi::poll_mask();
+-            if (raw == self->btnRawPrev) {
+-                if (self->btnStable < 2u) self->btnStable++;
+-            } else {
+-                self->btnRawPrev = raw;
+-                self->btnStable = 1u;
++            uint8_t valid = 0;
++            const uint8_t sample = planck_spmi::poll_mask(&valid);
++            v8Inc(&v8Stats.keyPolls);
++            if (planck_spmi::g_pon_ok && !(valid & 0x02u)) {
++                v8Inc(&v8Stats.ponErrors);
++                if (++self->ponReadFailures <= 4u)
++                    printf("PlanckBtn: PON sample unavailable #%u\n", self->ponReadFailures);
+             }
+-            if (self->btnStable >= 2u && raw != self->hwBtnMask) {
+-                self->hwBtnMask = raw;
+-                if (raw != 0u) self->unlockDone = true;
+-                uint8_t rep[2] = { 2u, static_cast<uint8_t>(self->homeBit | self->hwBtnMask) };
++            if (planck_spmi::g_volup_ok && !(valid & 0x04u)) {
++                if (++self->volumeReadFailures <= 4u)
++                    printf("PlanckBtn: volume sample unavailable #%u\n", self->volumeReadFailures);
++            }
++            // Two valid, identical samples per bit. Faults do not create releases.
++            const uint8_t stable = static_cast<uint8_t>(valid & self->btnValidPrev & ~(sample ^ self->btnRawPrev));
++            self->btnRawPrev = sample;
++            self->btnValidPrev = valid;
++            const uint8_t raw = static_cast<uint8_t>((self->hwBtnMask & ~stable) | (sample & stable));
++            if (raw != self->hwBtnMask) {
++                uint8_t rep[2] = { 2u, raw };
+                 v8Store(&v8Stats.stage, 6u);
+                 IOReturn brc = self->sendBytes(rep, sizeof(rep));
++                if (brc == kIOReturnSuccess) self->hwBtnMask = raw;
+                 v8Inc(&v8Stats.buttons);
+                 if (brc != kIOReturnSuccess) v8Inc(&v8Stats.buttonErrors);
+                 self->btnEvCount++;
+@@ -1886,6 +1909,7 @@
+         if (!self->touchReady) {
+             return 16u;
+         }
++        v8Inc(&v8Stats.touchPolls);
+         planck_touch::g_poll_count++;
+         if ((planck_touch::g_poll_count % 1500u) == 0u && planck_touch::g_stat_prints < 12u) {
+             planck_touch::g_stat_prints++;
+@@ -1901,12 +1925,14 @@
+             int ids[PLANCK_TOUCH_FINGERS];
+             uint16_t xs[PLANCK_TOUCH_FINGERS], ys[PLANCK_TOUCH_FINGERS];
+             v8Store(&v8Stats.stage, 4u);
+-            if (planck_touch::poll_frame(&n, ids, xs, ys)) {
++            const bool frame = planck_touch::poll_frame(&n, ids, xs, ys);
++            v8Store(&v8Stats.rxAttempts, planck_touch::g_int_count);
++            v8Store(&v8Stats.rxErrors, planck_touch::g_i2c_err_count);
++            if (frame && !v8Load(&self->stopping)) {
+                 if (!planck_edge::g_trace_real) {
+                     planck_edge::g_trace_real = 1;
+                     dumpDriverState(self->cachedDriver);
+                 }
+-                if (n > 0) self->unlockDone = true; // Real user touch cancels synthetic unlock
+                 v8Store(&v8Stats.stage, 5u);
+                 v8Inc(&v8Stats.packets);
+                 IOReturn rc = self->sendMultiTouch(n, ids, xs, ys);
+@@ -1929,7 +1955,7 @@
+ // BEGIN V8 gated
+     static void touchTick(OSObject *owner, IOTimerEventSource *source) {
+         PlanckHidInput *self = OSDynamicCast(PlanckHidInput, owner);
+-        if (!self || !source || self->isInactive()) return;
++        if (!self || !source || v8Load(&self->stopping) || self->isInactive()) return;
+         unsigned delay = 8u;
+         // handleReport may drop a gate. Do not enter the same hardware path twice.
+         if (!__atomic_exchange_n(&v8Stats.active, 1u, __ATOMIC_ACQUIRE)) {
+@@ -1939,7 +1965,7 @@
+             v8Inc(&v8Stats.primary);
+             v8Store(&v8Stats.active, 0u);
+         }
+-        if (delay) {
++        if (delay && !v8Load(&self->stopping)) {
+             const IOReturn ret = source->setTimeoutMS(delay);
+             v8Store(&v8Stats.lastArm, static_cast<unsigned>(ret));
+             if (ret != kIOReturnSuccess) v8Inc(&v8Stats.armErrors);
+@@ -1949,10 +1975,11 @@
+     static __attribute__((noinline)) IOReturn tryPoll(OSObject *owner, void *arg, void *, void *, void *) {
+         auto *self = static_cast<PlanckHidInput *>(owner);
+         auto *request = static_cast<V8Poll *>(arg);
+-        if (self->isInactive() || request->observed != v8Load(&v8Stats.primary)) return kIOReturnNotReady;
++        if (v8Load(&self->stopping) || self->isInactive() || request->observed != v8Load(&v8Stats.primary)) return kIOReturnNotReady;
+         if (__atomic_exchange_n(&v8Stats.active, 1u, __ATOMIC_ACQUIRE)) return kIOReturnBusy;
+-        if (!self->cachedDriver || !self->touchInited || !self->btnInited ||
+-            (!self->touchReady && !self->btnReady)) {
++        // A missed first timer must not preclude the first serialized read.
++        if (!self->cachedDriver || (self->touchInited && self->btnInited &&
++            !self->touchReady && !self->btnReady)) {
+             v8Store(&v8Stats.active, 0u);
+             return kIOReturnNotReady;
+         }
+@@ -1971,10 +1998,11 @@
+             return 250u;
+         }
+         if (stale < 2u) ++stale;
+-        if (stale < 2u || !current || !v8Gate || isInactive()) return 250u;
++        if (stale < 2u || !v8Gate || v8Load(&stopping) || isInactive()) return 250u;
+         V8Poll request = {current, 250u};
+         v8Inc(&v8Stats.tries);
+         IOReturn result = v8Gate->attemptAction(&PlanckHidInput::tryPoll, &request);
++        v8Store(&v8Stats.gateStatus, static_cast<unsigned>(result));
+         if (result != kIOReturnSuccess) {
+             v8Inc(&v8Stats.skipped);
+             return result == kIOReturnNotReady ? 250u : 50u;
+@@ -1984,13 +2012,31 @@
+ // END V8 gated
+     static void rescueThread(void *context, wait_result_t) {
+         auto *self = static_cast<PlanckHidInput *>(context);
+-        unsigned previous = 0, stale = 0;
+-        while (!self->isInactive()) {
++        unsigned previous = 0, stale = 0, reports = 0;
++        uint64_t statsAt = 0, grace = 0;
++        clock_interval_to_absolutetime_interval(4, kMillisecondScale, &grace);
++        while (!v8Load(&self->stopping) && !self->isInactive()) {
+             v8Inc(&v8Stats.iterations);
+             unsigned delay = self->rescueStep(previous, stale);
+-            if (assert_wait_timeout((event_t)&v8WakeEvent, THREAD_UNINT, delay, kMillisecondScale) == THREAD_WAITING)
++            if (v8Load(&self->stopping) || self->isInactive()) break;
++            if (mach_absolute_time() >= statsAt) {
++                planck_v11_snapshot(4u, ++reports);
++                clock_interval_to_deadline(reports < 72u ? 5000u : 30000u, kMillisecondScale, &statsAt);
++            }
++            uint64_t deadline = 0;
++            clock_interval_to_deadline(delay, kMillisecondScale, &deadline);
++            // An early signal must not compress the two stale observations.
++            while (!v8Load(&self->stopping) && mach_absolute_time() < deadline) {
++                if (assert_wait_deadline((event_t)&v8WakeEvent, THREAD_UNINT, deadline) != THREAD_WAITING) {
++                    IOSleep(1);
++                    continue;
++                }
++                __atomic_store_n(&v11Due, deadline + grace, __ATOMIC_RELEASE);
++                // A stop between the loop check and wait registration must not strand our retain.
++                if (v8Load(&self->stopping)) (void)thread_wakeup((event_t)&v8WakeEvent);
+                 (void)thread_block(THREAD_CONTINUE_NULL);
+-            else IOSleep(250);
++                __atomic_store_n(&v11Due, 0ULL, __ATOMIC_RELEASE);
++            }
+         }
+         self->release();
+         (void)thread_terminate(current_thread());
+@@ -1999,7 +2045,7 @@
+ 
+     static void tick(OSObject *owner, IOTimerEventSource *source) {
+         PlanckHidInput *self = OSDynamicCast(PlanckHidInput, owner);
+-        if (!self || !source) return;
++        if (!self || !source || v8Load(&self->stopping) || self->isInactive()) return;
+ 
+         if (!self->cachedDriver) {
+             IORegistryEntry *drv = findEventDriver(self, 4);
+@@ -2016,104 +2062,7 @@
+             printf("PlanckHID: re-published digitizer usage pair on %p\n", self->cachedDriver);
+         }
+ 
+-        if (!self->unlockEnabled || self->unlockDone) {
+-            source->setTimeoutMS(2000);
+-            return;
+-        }
+-
+-        const uint32_t ret = native_legacy_retirement_calls;
+-        if (self->phase == 0) {
+-            // Wait until Lock Screen has started rendering (past Apple logo frames 0..3 + PosterBoard #4).
+-            if (ret < 5) {
+-                source->setTimeoutMS(500);
+-                return;
+-            }
+-            if (self->readySinceTicks == 0) {
+-                self->lastObservedRetire = ret;
+-                self->readySinceTicks = 1;
+-                self->stableTicks = 0;
+-                printf("PlanckHID: Lock Screen detected (retire=%u), waiting to settle...\n", ret);
+-                source->setTimeoutMS(500);
+-                return;
+-            }
+-            self->readySinceTicks++;
+-            if (ret != self->lastObservedRetire) {
+-                self->lastObservedRetire = ret;
+-                self->stableTicks = 0;
+-            } else {
+-                self->stableTicks++;
+-            }
+-            // Start after 3s of no new frames (6 x 500ms) or 8s max (16 x 500ms) since retire >= 5.
+-            if (self->stableTicks < 6 && self->readySinceTicks < 16) {
+-                source->setTimeoutMS(500);
+-                return;
+-            }
+-            self->cycleNum++;
+-            self->cycleStartRetire = ret;
+-            self->phase = 1;
+-            source->setTimeoutMS(50);
+-            return;
+-        }
+-
+-        if (self->phase == 1) {
+-            self->homeBit = 1u;
+-            const uint8_t down[2] = { 2, static_cast<uint8_t>(self->homeBit | self->hwBtnMask) };
+-            self->lastHomeDown = self->sendBytes(down, sizeof(down));
+-            self->phase = 2;
+-            source->setTimeoutMS(100);
+-            return;
+-        }
+-
+-        if (self->phase == 2) {
+-            self->homeBit = 0u;
+-            const uint8_t up[2] = { 2, static_cast<uint8_t>(self->homeBit | self->hwBtnMask) };
+-            self->lastHomeUp = self->sendBytes(up, sizeof(up));
+-            self->swipeStep = 0;
+-            self->lastSwipeRc = kIOReturnSuccess;
+-            self->phase = 3;
+-            source->setTimeoutMS(400);
+-            return;
+-        }
+-
+-        if (self->phase == 3) {
+-            // 21 samples x 20ms from bottom edge (y=32500) upward to y=6500 along center x=16384.
+-            const uint16_t y = static_cast<uint16_t>(32500u - self->swipeStep * 1300u);
+-            IOReturn rc = self->sendSingleTouch(true, 16384u, y);
+-            if (rc != kIOReturnSuccess) self->lastSwipeRc = rc;
+-            self->swipeStep++;
+-            if (self->swipeStep < 21) {
+-                source->setTimeoutMS(20);
+-            } else {
+-                self->phase = 4;
+-                source->setTimeoutMS(20);
+-            }
+-            return;
+-        }
+-
+-        if (self->phase == 4) {
+-            IOReturn rc = self->sendSingleTouch(false, 16384u, 6500u);
+-            if (rc != kIOReturnSuccess) self->lastSwipeRc = rc;
+-            printf("PlanckHID: unlock cycle #%u sent (home=0x%x/0x%x swipe=0x%x edge=%u/%u retire=%u)\n",
+-                   self->cycleNum, (unsigned)self->lastHomeDown, (unsigned)self->lastHomeUp,
+-                   (unsigned)self->lastSwipeRc, planck_edge::g_contacts_edge, planck_edge::g_contacts_begun, ret);
+-            self->phase = 5;
+-            source->setTimeoutMS(5000);
+-            return;
+-        }
+-
+-        // Phase 5: verify frame delta 5s after gesture.
+-        const uint32_t delta = (ret >= self->cycleStartRetire) ? (ret - self->cycleStartRetire) : 0u;
+-        printf("PlanckHID: cycle #%u result delta=%u frames (retire=%u->%u)\n",
+-               self->cycleNum, delta, self->cycleStartRetire, ret);
+-        if (delta >= 8 || self->cycleNum >= 6) {
+-            self->unlockDone = true;
+-            printf("PlanckHID: auto-unlock finished (cycles=%u, retire=%u)\n", self->cycleNum, ret);
+-            source->setTimeoutMS(2000);
+-            return;
+-        }
+-        self->cycleNum++;
+-        self->cycleStartRetire = ret;
+-        self->phase = 1;
++        // Physical-only diagnostics. Leave the registration timer independent of user input.
+         source->setTimeoutMS(2000);
+     }
+ 
+@@ -2122,9 +2071,6 @@
+         return IOHIDDevice::init(properties);
+     }
+     bool start(IOService *provider) override {
+-        unsigned en = 1;
+-        PE_parse_boot_argn("planck-unlock", &en, sizeof(en));
+-        unlockEnabled = (en != 0);
+         setProperty("HIDDefaultBehavior", kOSBooleanTrue);
+         setProperty("Built-In", kOSBooleanTrue);
+         setProperty("DisplayIntegrated", kOSBooleanTrue);
+@@ -2165,6 +2111,32 @@
+         }
+         return true;
+     }
++    static IOReturn quiesceInputs(OSObject *owner, void *, void *, void *, void *) {
++        auto *self = static_cast<PlanckHidInput *>(owner);
++        if (self->timer) self->timer->disable();
++        if (self->touchTimer) self->touchTimer->disable();
++        return kIOReturnSuccess;
++    }
++    void stop(IOService *provider) override {
++        v8Store(&stopping, 1u);
++        (void)thread_wakeup((event_t)&v8WakeEvent);
++        // Serialize timer cancellation, but never join the helper under this gate.
++        if (inputLoop) (void)inputLoop->runAction(&PlanckHidInput::quiesceInputs, this);
++        IOHIDDevice::stop(provider);
++    }
++    void free() override {
++        // The helper holds its own reference until its last access to this device.
++        if (inputLoop) {
++            if (timer) inputLoop->removeEventSource(timer);
++            if (touchTimer) inputLoop->removeEventSource(touchTimer);
++            if (v8Gate) inputLoop->removeEventSource(v8Gate);
++        }
++        OSSafeReleaseNULL(timer);
++        OSSafeReleaseNULL(touchTimer);
++        OSSafeReleaseNULL(v8Gate);
++        OSSafeReleaseNULL(inputLoop);
++        IOHIDDevice::free();
++    }
+     OSString *newTransportString() const override {
+         return OSString::withCString("Virtual");
+     }
+@@ -2625,9 +2597,15 @@
+     '__ZN11IOHIDDeviceD2Ev': 0xfffffff004ad9518,
+     '__ZN11IOHIDDevice10gMetaClassE': 0xfffffff006ae6fa0,
+     '__ZTV11IOHIDDevice': hid_vptr - 16,
+-    '__ZN11IOHIDDevice4initEP12OSDictionary': hid_methods[14],
++    '__ZN11IOHIDDevice4initEP12OSDictionary': hid_methods[21],
++    '__ZN11IOHIDDevice4freeEv': hid_methods[14],
++    '__ZN11IOHIDDevice4stopEP9IOService': hid_methods[87],
+     '__ZN11IOHIDDevice5startEP9IOService': hid_methods[86],
+ })
++require(hentries[14] == '__ZN14PlanckHidInput4freeEv' and
++        hentries[21] == '__ZN14PlanckHidInput4initEP12OSDictionary' and
++        hentries[86] == '__ZN14PlanckHidInput5startEP9IOService' and
++        hentries[87] == '__ZN14PlanckHidInput4stopEP9IOService', 'Planck HID lifecycle ABI')
+ for idx, name in enumerate(hentries):
+     if '11IOHIDDevice' in name:
+         bindings[name] = hid_methods[idx]
+@@ -2771,12 +2749,14 @@
+ }
+ void native_legacy_gop_mapping_checkpoint(void) {}
+ void native_legacy_client_checkpoint(void) {}
++void planck_v11_snapshot(unsigned, unsigned);
+ void native_legacy_pm_observed(unsigned stage, IOReturn status, unsigned long ordinal) {
+     native_legacy_pm_stage = stage; native_legacy_pm_status = status;
+     native_legacy_pm_ordinal = (uint32_t)ordinal;
+     uint32_t n = native_legacy_pm_calls;
+     native_legacy_pm_calls = n + 1;
+     if (stage == 3) native_legacy_pm_callbacks = native_legacy_pm_callbacks + 1;
++    if (n < 24) planck_v11_snapshot(3u, n);
+     if (n < 24) printf("PlanckDisplay: pm #%u stage=%u status=0x%x ord=%lu\n", n, stage, (unsigned)status, ordinal);
+ }
+ void native_legacy_surface_rejected(uint64_t w, uint64_t h, uint32_t fmt, uint32_t planes, uint64_t stride, uint64_t alloc, uint64_t mem) {
+@@ -2788,6 +2768,7 @@
+ void native_legacy_frame_observed(unsigned kind, uint64_t count, uint64_t minx, uint64_t miny, uint64_t maxx, uint64_t maxy) {
+     uint32_t n = native_legacy_frame_count;
+     native_legacy_frame_count = n + 1;
++    if (n < 8) planck_v11_snapshot(2u, n);
+     if (n < 8) printf("planck-fb: frame %u kind %u: %llu lit (%llu,%llu)-(%llu,%llu)\n", n, kind, count, minx, miny, maxx, maxy);
+ }
+ void native_legacy_frame_colors_observed(const uint32_t *, const uint64_t *, uint64_t) {}
+@@ -2889,6 +2870,7 @@
+     uint32_t n = native_legacy_retirement_calls;
+     native_legacy_retirement_calls = n + 1;
+     if (n < 6) {
++        if (presented && frames) planck_v11_snapshot(1u, n);
+         printf("PlanckDisplay: retire #%u comp=%u pres=%u frames=%u\n", n, completed, presented, frames);
+     }
+ }

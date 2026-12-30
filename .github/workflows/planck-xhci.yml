@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches: [ci/planck-xnu-arm64]
-    paths: [.github/workflows/planck-xhci.yml, .github/planck/rtl9210.patch, .github/planck/log-diagnostic.patch, .github/planck/witness.patch, .github/planck/planck_timer.py, .github/planck/sync-gop.patch, .github/planck/sync-board.patch, .github/planck/input.patch, .github/planck/observe.patch, .github/planck/read-copy.patch]
+    paths: [.github/workflows/planck-xhci.yml, .github/planck/rtl9210.patch, .github/planck/log-diagnostic.patch, .github/planck/witness.patch, .github/planck/planck_timer.py, .github/planck/sync-gop.patch, .github/planck/sync-board.patch, .github/planck/input.patch, .github/planck/observe.patch, .github/planck/read-copy.patch, .github/planck/input-clock.patch, .github/planck/physical-input.patch]
 
 permissions:
   contents: read
@@ -105,6 +105,11 @@ jobs:
           test "$(git -C armcpu rev-parse HEAD)" = 7620b6517dd101e13467d1bf7eb27602ea6b2d2a
           test "$(git -C overlay rev-parse HEAD)" = "$GITHUB_SHA"
           python3 -I -B overlay/.github/planck/planck_timer.py armcpu device/patches/drivers/armcpu-timer-intid.patch
+          clockpatch="$GITHUB_WORKSPACE/overlay/.github/planck/input-clock.patch"
+          test "$(shasum -a 256 "$clockpatch" | cut -d' ' -f1)" = 4ddf0ad897be414b73a9b2c60a8af08153261a5faad3e1c7ccfa5c1e1454e086
+          git -C armcpu apply --check --whitespace=error "$clockpatch"
+          git -C armcpu apply --whitespace=error "$clockpatch"
+          test "$(shasum -a 256 armcpu/ArmCpu.cpp | cut -d' ' -f1)" = c16b0efd9877c7c467ae9ddcc24eb35963c9d6505b1477c8f30026a6fcf63481
           shasum -a 256 armcpu/ArmCpu.cpp armcpu/ArmCpuSleep.h >> "$RUNNER_TEMP/report/inputs.txt"
       - name: Verify V5, add pre-frame status markers and bounded log writes
         run: |
@@ -170,6 +175,10 @@ jobs:
           git -C device apply --check --whitespace=error "$patchdir/read-copy.patch"
           git -C device apply --whitespace=error "$patchdir/read-copy.patch"
           test "$(shasum -a 256 device/scripts/build-planck-shim.py | cut -d' ' -f1)" = ed49e18876c440df6220fcc339d649aae93b80145f807ae33f464f0657924120
+          test "$(shasum -a 256 "$patchdir/physical-input.patch" | cut -d' ' -f1)" = 3fd71b7422ad9d5418c11344e5fb6b490f38e451add8f7a65339fe05a099d8c9
+          git -C device apply --check --whitespace=error "$patchdir/physical-input.patch"
+          git -C device apply --whitespace=error "$patchdir/physical-input.patch"
+          test "$(shasum -a 256 device/scripts/build-planck-display.py | cut -d' ' -f1)" = c1083ad4d74f5723232d56d71d559984df79c0df9916aece490cec60eaee8cf2
           python3 -I -B -m py_compile device/scripts/build-planck-display.py device/scripts/build-planck-shim.py
           shasum -a 256 gop/NativeLegacyDisplay.cpp device/scripts/build-planck-display.py device/scripts/build-planck-shim.py >> "$RUNNER_TEMP/report/inputs.txt"
       - name: Prepare the merged board source series
@@ -219,6 +228,8 @@ jobs:
           assert (magic,cpu,kind) == (0xfeedfacf,0x100000c,2)
           assert count > 0 and 32 + size <= path.stat().st_size
           data = path.read_bytes()
+          assert b'PlanckV11 input src=' in data and b'PlanckV11 poll src=' in data
+          assert b'PlanckBtn: PON sample unavailable' in data and b'planck-unlock' not in data
           assert b'Planck USB V4 try=' in data and b'Planck BOT V4 luncc=' in data
           assert b'PlanckLogStatus t=' in data and b'PlanckLogWorker create_rc=' in data
           assert b'PlanckV6 create=ok' in data and b'PlanckV6 tick=' in data
